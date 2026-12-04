@@ -313,7 +313,9 @@ def confirm_track(artist: str | None, title: str | None,
     if not config.get("websearch.enabled", True):
         return out
 
-    timeout = float(config.get("websearch.timeout_s", 12))
+    # Tolerance matters here: this runs per file inside a library scan, and a
+    # junk value used to abort the whole walk with a float() error.
+    timeout = config.number("websearch.timeout_s", 12, 1, 120)
     headers = {"User-Agent": config.get("enrich.user_agent", "VirtualDJ/1.0")}
     best_score = 0.0
     transport_ok = False

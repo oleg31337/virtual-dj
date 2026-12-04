@@ -132,16 +132,24 @@ class ManagedIcecast:
         """Render icecast.xml from the app config. Returns the path written."""
         with open(self.template_path(), "r", encoding="utf-8") as fh:
             tmpl = fh.read()
-        source_password = str(config.get("icecast.source_password", "hackme"))
-        # Both are overridable from .env; an empty value means "keep the
-        # default" (admin) or "same as the source password" (relay).
-        admin_password = config.env_str("VDJ_ICECAST_ADMIN_PASSWORD", "admin")
+        # Generated-and-persisted when nothing is configured: a well-known
+        # source/admin password turns an exposed Icecast port into "anybody can
+        # publish over the owner's mount / retitle it / kick the source".
+        source_password = config.secret("icecast.source_password")
+        admin_password = config.secret("icecast.admin_password")
         relay_password = config.env_str("VDJ_ICECAST_RELAY_PASSWORD", source_password)
         port = int(config.get("icecast.port", 8008))
         hostname = str(config.get("icecast.hostname", "virtual-dj"))
         mount = str(config.get("icecast.mount", "virtualdj")).lstrip("/") or "virtualdj"
         stream_name = str(config.get("stream.station_name", "Virtual DJ"))
+        max_listeners = int(config.number("icecast.max_listeners", 100, 0))
+        max_clients = int(config.number("icecast.max_clients", 400, 1))
         os.makedirs(_LOGDIR, exist_ok=True)
+        # Same reason: the log dir holds the access/error logs and this file.
+        try:
+            os.chmod(_LOGDIR, 0o700)
+        except OSError:
+            pass
         rendered = tmpl
         for ph, val in (
             ("${ICECAST_SOURCE_PASSWORD}", source_password),
@@ -151,6 +159,8 @@ class ManagedIcecast:
             ("${ICECAST_HOSTNAME}", hostname),
             ("${ICECAST_MOUNT}", mount),
             ("${ICECAST_STREAM_NAME}", stream_name),
+            ("${ICECAST_MAX_LISTENERS}", str(max_listeners)),
+            ("${ICECAST_MAX_CLIENTS}", str(max_clients)),
         ):
             # XML-escape every substituted value: they come from config.json /
             # the web UI, and one "&" or "<" (a station name, a password) would
@@ -158,6 +168,12 @@ class ManagedIcecast:
             rendered = rendered.replace(ph, _xml_escape(val))
         with open(_RENDERED_PATH, "w", encoding="utf-8") as fh:
             fh.write(rendered)
+        # The rendered file carries the source and admin passwords: nobody else
+        # needs to read it (the daemon runs as the same user that wrote it).
+        try:
+            os.chmod(_RENDERED_PATH, 0o600)
+        except OSError:
+            pass
         log.info(
             "rendered icecast config -> %s (mount /%s, port %s)",
             _RENDERED_PATH, mount, port,

@@ -28,6 +28,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import db
+
 from . import config
 
 log = logging.getLogger("virtual_dj.maintenance")
@@ -135,6 +137,35 @@ def _stale_files() -> list[Path]:
 _LAST: dict[str, Any] = {}
 
 
+def _prune_dj_scripts() -> int:
+    """Delete old rows from the append-only DJ-script log.
+
+    Every prepared break INSERTs one row and nothing ever reads the old ones, so
+    the table grew for the lifetime of the station. ``cache.dj_script_max_age_days``
+    bounds it (0 = keep everything). Committed immediately: this runs on the
+    housekeeping thread while the scanner and the broadcaster write to the same
+    database, and the SQLite write lock must not be held longer than one statement.
+    """
+    days = config.number("cache.dj_script_max_age_days", 30, 0)
+    if not days:
+        return 0
+    cutoff = time.time() - days * 86400
+    try:
+        conn = db.connect()
+        cur = conn.execute(
+            "DELETE FROM dj_scripts WHERE created_at IS NOT NULL AND created_at < ?",
+            (cutoff,),
+        )
+        removed = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        conn.commit()
+    except Exception as exc:  # noqa: BLE001 - housekeeping must never kill the loop
+        log.debug("could not prune dj_scripts: %s", exc)
+        return 0
+    if removed:
+        log.info("pruned %d DJ-script row(s) older than %d days", removed, int(days))
+    return removed
+
+
 def clean(force: bool = False) -> dict[str, Any]:
     """Prune the cache and stale partial writes. Returns a report.
 
@@ -192,12 +223,16 @@ def clean(force: bool = False) -> dict[str, Any]:
         else:
             kept_bytes += _size(path)
 
+    # 3. the dj_scripts log (append-only; nothing reads old rows)
+    scripts_pruned = _prune_dj_scripts()
+
     report = {
         "removed_files": len(removed),
         "removed_bytes": freed,
         "removed": removed[:50],
         "protected": sorted(protect),
         "kept_files": len([p for p in _files(config.DJ_CACHE_DIR, (".mp3",))]),
+        "pruned_script_rows": scripts_pruned,
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     _LAST.update(report)

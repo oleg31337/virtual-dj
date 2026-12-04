@@ -34,7 +34,17 @@ ENV PYTHONUNBUFFERED=1 \
     # Parallel loudness analyses (background measurement pass). 2 keeps the
     # container responsive; raise it near the core count for a faster first
     # pass. Overridable at runtime from the web UI (data/config.json wins).
-    VDJ_LOUDNESS_WORKERS=2
+    VDJ_LOUDNESS_WORKERS=2 \
+    # Listener ceilings for a station whose port is reachable from the internet:
+    # /stream.mp3 connections the app serves, and listeners the Icecast mount
+    # accepts. 0 = unlimited. Overridable from .env / the web UI.
+    VDJ_STREAM_MAX_LISTENERS=100 \
+    VDJ_ICECAST_MAX_LISTENERS=100 \
+    # Control-surface password (web UI + /api + /ws). EMPTY means open, which is
+    # the LAN default; set it in .env before exposing the port publicly. Audio
+    # (the Icecast mount and /stream.mp3) is never gated by it.
+    VDJ_AUTH_USER=admin \
+    VDJ_AUTH_PASSWORD=
 
 # ffmpeg (decode/transcode + the icecast pusher) + icecast2 (streaming server).
 # Installed WITH recommends: the MPEG/MP3 stream handler in this build relies on

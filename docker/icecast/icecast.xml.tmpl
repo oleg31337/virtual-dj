@@ -9,10 +9,17 @@
   <admin>dj@virtual-dj.local</admin>
 
   <limits>
-    <clients>100</clients>
-    <sources>2</sources>
+    <!-- More client slots than the per-mount ceiling below: filling <clients>
+         is an unauthenticated way to lock every real listener out, and it used to
+         sit at the same 100 as the mount. -->
+    <clients>${ICECAST_MAX_CLIENTS}</clients>
+    <!-- Exactly one source: the app's own pusher. A second slot would let anyone
+         who learned the source password publish their own mount from this IP. -->
+    <sources>1</sources>
     <queue-size>524288</queue-size>
-    <client-timeout>30</client-timeout>
+    <!-- Reclaim stalled listeners sooner: a connection that stops reading must
+         not hold a slot (each one is a seat a real listener cannot use). -->
+    <client-timeout>20</client-timeout>
     <header-timeout>15</header-timeout>
     <!-- Generous source-timeout: the app relays a continuous, already-encoded
          MP3 feed, so the source should never go idle. A high value means a
@@ -69,6 +76,10 @@
     <stream-genre>Various</stream-genre>
     <stream-description>Self-hosted personal radio</stream-description>
     <public>0</public>
+    <!-- Per-mount listener ceiling (0 = unlimited). The app's /stream.mp3 has its
+         own ceiling (stream.max_listeners); this one covers players that connect
+         to the Icecast mount directly, which is the path the internet sees. -->
+    <max-listeners>${ICECAST_MAX_LISTENERS}</max-listeners>
   </mount>
 
   <!-- Drop privileges after start (same as the Debian systemd setup: icecast

@@ -11,6 +11,7 @@ import logging
 import math
 import os
 import random
+import secrets
 import threading
 from copy import deepcopy
 from pathlib import Path
@@ -92,6 +93,10 @@ DEFAULTS: dict[str, Any] = {
         "sample_rate": 44100,
         "channels": 2,
         "station_name": "Virtual DJ",
+        # How many /stream.mp3 connections the app serves at once. Each one holds
+        # a buffer and a task, so an open port needs a ceiling (0 = unlimited,
+        # for a trusted LAN). The app's own Icecast relay is always allowed.
+        "max_listeners": env_int("VDJ_STREAM_MAX_LISTENERS", 100),
     },
     "dj": {
         "enabled": True,
@@ -223,6 +228,9 @@ DEFAULTS: dict[str, Any] = {
         "dj_max_age_hours": 48,
         "dj_max_mb": 256,
         "tmp_grace_minutes": 60,
+        # dj_scripts is an append-only log of generated DJ lines (one row per
+        # break). Nothing reads old rows, so they are pruned; 0 keeps them all.
+        "dj_script_max_age_days": 30,
     },
     "playback": {
         "shuffle": True,
@@ -320,8 +328,24 @@ DEFAULTS: dict[str, Any] = {
         "port": env_int("VDJ_ICECAST_PORT", 8008),
         # Mountpoint the pusher publishes to.
         "mount": env_str("VDJ_ICECAST_MOUNT", "virtualdj"),
-        # Source (relay) password — must match the rendered icecast.xml.
-        "source_password": env_str("VDJ_ICECAST_SOURCE_PASSWORD", "hackme"),
+        # Source (relay) password — must match the rendered icecast.xml. Empty
+        # means "generate one and keep it" (see config.secret): the old default,
+        # "hackme", is a known credential, and this port is often reachable from
+        # the internet so an attacker could publish over our own mount.
+        "source_password": env_str("VDJ_ICECAST_SOURCE_PASSWORD", ""),
+        # Icecast's admin password (metadata pushes, killsource). Same rule: the
+        # old "admin"/"admin" default let anyone retitle the stream or kick the
+        # source once the Icecast port was exposed.
+        "admin_password": env_str("VDJ_ICECAST_ADMIN_PASSWORD", ""),
+        # Per-mount listener ceiling rendered into icecast.xml (0 = unlimited).
+        "max_listeners": env_int("VDJ_ICECAST_MAX_LISTENERS", 100),
+        # Total client slots for the whole Icecast server (must exceed the mount's
+        # ceiling; filling it is otherwise a way to lock listeners out).
+        "max_clients": env_int("VDJ_ICECAST_MAX_CLIENTS", 400),
+        # Scheme clients should use for the external URL, for the display in the
+        # Streaming card. Empty = follow the page's own protocol (so an
+        # https-fronted UI does not hand out a cleartext URL).
+        "public_scheme": env_str("VDJ_ICECAST_PUBLIC_SCHEME", ""),
         # Port external players hit (the published Docker port / the host's
         # Icecast port). The web UI builds the external URL from this. In the
         # single-container deployment this must match ``port`` (the container's
@@ -547,9 +571,97 @@ def randint_range(dot_min: str, dot_max: str, default_min: int,
     sentence counts. If the configured max < min the values are swapped, and
     negatives are clamped to 0, so a mis-set config can never raise here.
     """
-    lo = int(get(dot_min, default_min) or 0)
-    hi = int(get(dot_max, default_max) or 0)
+    # Through number(): a hand-edited or UI-saved "abc" used to raise ValueError
+    # out of the queue builder (refill aborts -> silent station) and out of every
+    # DJ script. This function's whole point is that a mis-set config cannot.
+    lo = int(number(dot_min, default_min, 0))
+    hi = int(number(dot_max, default_max, 0))
     lo, hi = max(0, min(lo, hi)), max(0, max(lo, hi))
     if lo == hi:
         return lo
     return random.randint(lo, hi)
+
+
+# --- secrets that must survive a restart -----------------------------------
+
+REDACTED = "***"
+
+# Values that are published credentials rather than secrets. A station whose
+# Icecast port is reachable from the internet must not keep using them.
+WEAK_SECRETS = frozenset({"", "hackme", "admin", "changeme", "password", "secret"})
+
+# Paths whose values are credentials: masked on the way OUT to the web UI (a
+# GET /api/config on an internet-reachable port used to hand out the Icecast
+# source password, i.e. the ability to publish over the owner's own mount).
+SECRET_PATHS: tuple[str, ...] = (
+    "icecast.source_password",
+    "icecast.admin_password",
+)
+
+
+def secret(dotpath: str, *, length: int = 24) -> str:
+    """Return a persisted secret for ``dotpath``, generating one on first use.
+
+    Icecast's source and admin passwords defaulted to the well-known "hackme" /
+    "admin". That is only harmless while the port is LAN-only, and this station's
+    stream is meant to be reachable from the internet. So: use the value from the
+    environment or ``data/config.json`` when one is set, otherwise mint a random
+    one ONCE, store it, and hand the same value to the pusher, the rendered
+    icecast.xml and the metadata client — a container rebuild therefore never
+    silently changes the password under a running pusher.
+    """
+    value = str(get(dotpath, "") or "").strip()
+    if value and value not in WEAK_SECRETS:
+        return value
+    with _LOCK:
+        value = str(get(dotpath, "") or "").strip()
+        if value and value not in WEAK_SECRETS:
+            return value
+        value = secrets.token_urlsafe(length)
+        parts = dotpath.split(".")
+        patch: dict[str, Any] = {}
+        node = patch
+        for part in parts[:-1]:
+            node[part] = {}
+            node = node[part]
+        node[parts[-1]] = value
+        save_config(patch)
+        log.info("%s was unset or a published default: generated a random one "
+                 "and stored it in %s", dotpath, CONFIG_PATH.name)
+        return value
+
+
+def redacted(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A copy of the config safe to hand to a client (secrets masked)."""
+    data = deepcopy(cfg if cfg is not None else load_config())
+    for dotpath in SECRET_PATHS:
+        parts = dotpath.split(".")
+        node: Any = data
+        for part in parts[:-1]:
+            if not isinstance(node, dict) or part not in node:
+                node = None
+                break
+            node = node[part]
+        if isinstance(node, dict) and str(node.get(parts[-1]) or "").strip():
+            node[parts[-1]] = REDACTED
+    return data
+
+
+def strip_redacted(patch: dict[str, Any]) -> dict[str, Any]:
+    """Drop masked values from an incoming patch so they cannot overwrite a secret.
+
+    The UI round-trips whatever GET /api/config returned; without this, saving a
+    card would write the literal ``***`` over the real Icecast password.
+    """
+    if not isinstance(patch, dict):
+        return patch
+    for dotpath in SECRET_PATHS:
+        parts = dotpath.split(".")
+        node: Any = patch
+        for part in parts[:-1]:
+            node = node.get(part) if isinstance(node, dict) else None
+            if node is None:
+                break
+        if isinstance(node, dict) and node.get(parts[-1]) == REDACTED:
+            node.pop(parts[-1], None)
+    return patch

@@ -49,15 +49,29 @@ services:
       VDJ_ICECAST_HOST: "127.0.0.1"
       VDJ_ICECAST_PORT: "${ICECAST_PORT:-8008}"
       VDJ_ICECAST_MOUNT: "${ICECAST_MOUNT:-virtualdj}"
-      VDJ_ICECAST_SOURCE_PASSWORD: "${ICECAST_SOURCE_PASSWORD:-hackme}"
+      VDJ_ICECAST_SOURCE_PASSWORD: "${ICECAST_SOURCE_PASSWORD:-}"
       VDJ_ICECAST_PUBLIC_PORT: "${ICECAST_PORT:-8008}"
       VDJ_ICECAST_PUBLIC_HOST: "${ICECAST_PUBLIC_HOST:-}"
-      # Icecast's own admin/relay credentials. Leave blank to keep the defaults
-      # (admin / same-as-source). They are only reachable on the container's
-      # loopback, but set them if you ever expose Icecast beyond the LAN.
+      VDJ_ICECAST_PUBLIC_SCHEME: "${ICECAST_PUBLIC_SCHEME:-}"
+      # Icecast's own admin credential. Blank = a random one is generated on first
+      # boot and kept in data/config.json. Never leave this at a published default
+      # ("admin"/"hackme") on a port the internet can reach: it would let anyone
+      # retitle the stream or kick the source.
       VDJ_ICECAST_HOSTNAME: "${VDJ_ICECAST_HOSTNAME:-virtual-dj}"
       VDJ_ICECAST_ADMIN_PASSWORD: "${ICECAST_ADMIN_PASSWORD:-}"
       VDJ_ICECAST_RELAY_PASSWORD: "${ICECAST_RELAY_PASSWORD:-}"
+      VDJ_ICECAST_MAX_LISTENERS: "${VDJ_ICECAST_MAX_LISTENERS:-100}"
+      # Password for the CONTROL surface (UI + /api + /ws). Blank = open, which is
+      # fine on a trusted LAN; set it before exposing the port to the internet.
+      # Audio (the Icecast mount and /stream.mp3) stays public either way.
+      # Dead-air skipping: how many seconds of silence skip the track, and what
+      # counts as silence. Read by the app but never forwarded before, so setting
+      # them in .env silently did nothing.
+      VDJ_SILENCE_SKIP_S: "${VDJ_SILENCE_SKIP_S:-10}"
+      VDJ_SILENCE_DB: "${VDJ_SILENCE_DB:-}"
+      VDJ_AUTH_PASSWORD: "${VDJ_AUTH_PASSWORD:-}"
+      VDJ_AUTH_USER: "${VDJ_AUTH_USER:-admin}"
+      VDJ_STREAM_MAX_LISTENERS: "${VDJ_STREAM_MAX_LISTENERS:-100}"
       # In-container mount point of the music library. Only change it together
       # with the `volumes:` mapping below.
       VDJ_MUSIC_DIR: "${VDJ_MUSIC_DIR:-/music}"
@@ -84,8 +98,10 @@ services:
       VDJ_LISTENER_GRACE_S: "${VDJ_LISTENER_GRACE_S:-30}"
       VDJ_LISTENER_POLL_S: "${VDJ_LISTENER_POLL_S:-5}"
     ports:
-      # Web UI / app API.
-      - "${HTTP_PORT:-8420}:8420"
+      # Web UI / app API. HTTP_BIND lets the operator keep it off the public
+      # interface (e.g. HTTP_BIND=127.0.0.1 with a reverse proxy in front, or the
+      # LAN IP only): an unbound publish listens on every interface the host has.
+      - "${HTTP_BIND:-0.0.0.0}:${HTTP_PORT:-8420}:8420"
       # Icecast mount for external players (Winamp / VLC / Sonos). BOTH sides of
       # the mapping use ICECAST_PORT so the host port the players hit equals the
       # port Icecast actually listens on inside the container. Change ICECAST_PORT

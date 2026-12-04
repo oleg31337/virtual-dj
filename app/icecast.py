@@ -101,7 +101,7 @@ class IcecastPusher:
         host = config.get("icecast.host", "127.0.0.1")
         port = _as_int(config.get("icecast.port", 8008), 8008)
         mount = config.get("icecast.mount", "virtualdj")
-        password = config.get("icecast.source_password", "hackme")
+        password = config.secret("icecast.source_password")
         # env_int, not int(os.environ[...]): compose forwards an unset var as
         # the empty string, and int("") used to raise ValueError inside the
         # supervisor thread -- killing the pusher for good.
@@ -182,8 +182,11 @@ class IcecastPusher:
                     stderr.append(line)
                     if logged < 20:
                         logged += 1
+                        # Masked like the launch line: when Icecast rejects the
+                        # source, ffmpeg echoes the URL it failed on — password
+                        # included — into the log.
                         log.warning("icecast pusher: %s",
-                                    line.decode("utf-8", "replace").rstrip())
+                                    _mask([line.decode("utf-8", "replace")]).rstrip())
                 if proc.poll() is not None:
                     break
                 time.sleep(0.1)

@@ -87,6 +87,13 @@ async function act(label, fn, done = null) {
 const refreshConfig = () =>
   loadConfig().catch((e) => console.warn('config reload failed:', e));
 
+// The DJ cadence label. "never" ONLY when both bounds are 0: config.randint_range
+// swaps and clamps a mis-set pair, so min=2/max=0 rolls 0..2 tracks — the label
+// must describe what the station does, not what the fields look like.
+const talkRangeLabel = (tmin, tmax) => (tmin === 0 && tmax === 0)
+  ? 'never'
+  : `${Math.min(tmin, tmax)}–${Math.max(tmin, tmax)}`;
+
 const fmtTime = (s) => {
   if (!s && s !== 0) return '0:00';
   const m = Math.floor(s / 60);
@@ -146,6 +153,11 @@ function toggleListen() {
 }
 
 /* ---------- live state ---------- */
+
+// The persisted search term (filled by loadConfig); '' before the first load.
+function savedSearch() {
+  return document.getElementById('search')?.value.trim() || '';
+}
 
 function renderState(s) {
   $('np-kind').textContent = (s.kind || 'idle').toUpperCase();
@@ -229,7 +241,7 @@ function renderState(s) {
   const link = $('stream-link');
   if (ice.enabled) {
     const host = icecastExternalHost(ice);
-    const url = `http://${host}:${ice.public_port}/${ice.mount}`;
+    const url = `${icecastScheme(ice)}://${host}:${ice.public_port}/${ice.mount}`;
     link.href = url;
     link.textContent = `Winamp/VLC: ${host}:${ice.public_port}/${ice.mount}`;
     link.title = 'Open this URL in Winamp, VLC, or any SHOUTcast/Icecast player';
@@ -248,6 +260,15 @@ function renderState(s) {
 // was opened from (so Winamp/VLC on the same LAN host work), but uses the
 // explicitly configured public_host when set (reverse proxy, different LAN
 // hostname, public DNS, ...).
+// Scheme for the external URL. Configured (icecast.public_scheme) wins; blank
+// means "whatever this page was served over" — an https-fronted UI must not hand
+// out a cleartext URL that mixed-content rules (and the user) would reject.
+function icecastScheme(ice) {
+  const configured = (ice && ice.public_scheme) || (window.__icecast && window.__icecast.public_scheme);
+  if (configured) return String(configured).replace(':', '');
+  return location.protocol === 'https:' ? 'https' : 'http';
+}
+
 function icecastExternalHost(ice) {
   const explicit = (ice && ice.public_host) || (window.__icecast && window.__icecast.public_host);
   if (explicit) return explicit;
@@ -260,7 +281,7 @@ function renderIcecastFromState(s) {
   const u = $('icecast-url');
   if (u && document.activeElement !== u) {
     const host = icecastExternalHost(ice);
-    u.value = `http://${host}:${ice.public_port}/${ice.mount}`;
+    u.value = `${icecastScheme(ice)}://${host}:${ice.public_port}/${ice.mount}`;
   }
 }
 
@@ -293,7 +314,8 @@ async function loadIcecastStatus() {
       if (d.bitrate) parts.push(`${d.bitrate} kbps`);
       note.textContent = parts.join(' · ');
       if (document.activeElement !== url) {
-        url.value = `http://${icecastExternalHost()}:${icecastPublicPort()}/${d.mount.replace(/^\//, '')}`;
+        url.value = `${icecastScheme()}://${icecastExternalHost()}:`
+          + `${icecastPublicPort()}/${d.mount.replace(/^\//, '')}`;
       }
     } else {
       status.textContent = '○ not connected';
@@ -518,7 +540,7 @@ async function loadConfig() {
   const tmin = cfg.dj?.talk_min ?? 2, tmax = cfg.dj?.talk_max ?? 4;
   $('dj-talk-min').value = tmin;
   $('dj-talk-max').value = tmax;
-  $('talk-val').textContent = (tmax === 0) ? 'never' : `${tmin}–${tmax}`;
+  $('talk-val').textContent = talkRangeLabel(tmin, tmax);
   const smin = cfg.dj?.sent_min ?? 1, smax = cfg.dj?.sent_max ?? 3;
   $('dj-sent-min').value = smin;
   $('dj-sent-max').value = smax;
@@ -526,7 +548,12 @@ async function loadConfig() {
   $('dj-style').value = cfg.dj?.style ?? '';
   $('dj-enabled').checked = cfg.dj?.enabled ?? true;
   $('enrich-enabled').checked = cfg.enrich?.enabled ?? true;
-  $('shuffle').checked = cfg.playback?.shuffle ?? false;
+  $('shuffle').checked = cfg.playback?.shuffle ?? true;
+  // The search term is a SERVER-side filter (playback.search narrows every
+  // queue query), so it has to be restored into the box: it used to be a
+  // one-way write, leaving the station playing a filtered subset while the box
+  // looked empty and the library list showed everything.
+  $('search').value = cfg.playback?.search ?? '';
   state.activeGenres = new Set(cfg.playback?.genres || []);
   state.activeDecades = new Set(cfg.playback?.decades || []);
   // Artist filter (playback.artists). It narrows the queue the same way the genre
@@ -547,6 +574,8 @@ async function loadConfig() {
   // card with an "Apply & restart Icecast" button that could never enable it.
   const enabledInput = $('icecast-enabled');
   if (enabledInput) enabledInput.checked = !!ice.enabled;
+  const schemeInput = $('icecast-scheme');
+  if (schemeInput) schemeInput.value = ice.public_scheme || '';
 
   await loadTtsCard();
 
@@ -1195,10 +1224,20 @@ function wire() {
   $('icecast-copy').onclick = () => {
     const u = $('icecast-url');
     if (u && u.value && u.value !== '(icecast disabled)') {
-      navigator.clipboard?.writeText(u.value);
-      $('icecast-copy').textContent = 'Copied!';
-      setTimeout(() => { $('icecast-copy').textContent = 'Copy'; }, 1500);
-      toast('Stream URL copied to the clipboard');
+      // navigator.clipboard only exists on a secure origin, and this radio is
+      // normally served over plain http on the LAN — claiming "Copied!" there was
+      // a lie (the optional call silently did nothing).
+      if (!navigator.clipboard) {
+        toast('The clipboard needs https — select the URL and copy it by hand', 'err');
+        return;
+      }
+      navigator.clipboard.writeText(u.value).then(() => {
+        $('icecast-copy').textContent = 'Copied!';
+        setTimeout(() => { $('icecast-copy').textContent = 'Copy'; }, 1500);
+        toast('Stream URL copied to the clipboard');
+      }).catch(() => {
+        toast('Could not reach the clipboard — select the URL and copy it by hand', 'err');
+      });
     } else {
       toast('Icecast is disabled, so there is no external stream URL yet', 'info');
     }
@@ -1228,6 +1267,7 @@ function wire() {
         icecast: {
           enabled: $('icecast-enabled') ? $('icecast-enabled').checked : true,
           port, public_port: port, public_host: host,
+          public_scheme: $('icecast-scheme') ? $('icecast-scheme').value : '', 
         },
         playback: {
           // Presence: stop the station while nobody is listening, and start it
@@ -1300,8 +1340,15 @@ function wire() {
   };
 
   $('save-dir').onclick = async () => {
+    const dir = $('music-dir').value.trim();
+    if (!dir) {
+      // An empty music_dir resolves to the app's own working directory, so the
+      // next Rescan walked the app folder and flagged the whole library missing.
+      toast('Enter the music folder first — nothing was saved', 'err');
+      return;
+    }
     const ok = await act('Save directory', () => api('/api/config', {
-      method: 'PUT', body: JSON.stringify({ music_dir: $('music-dir').value.trim() }),
+      method: 'PUT', body: JSON.stringify({ music_dir: dir }),
     }), 'Music folder saved');
     if (ok !== null) refreshConfig();
   };
@@ -1314,11 +1361,15 @@ function wire() {
     return s === '' ? fallback : Number(s);
   };
   $('save-llm').onclick = async () => {
+    // Editing the URL empties the model dropdown ("click Load models"). Sending
+    // that empty value wiped llm.model, and the DJ silently fell back to its
+    // templated line forever. Same guard the voice select has.
+    const modelChoice = $('llm-model').value;
     const patch = {
       llm: {
         enabled: $('llm-enabled').checked,
         base_url: $('llm-url').value.trim(),
-        model: $('llm-model').value,
+        ...(modelChoice ? { model: modelChoice } : {}),
         timeout_s: numOr('llm-timeout', 120),
         temperature: numOr('llm-temperature', 0.7),
         retries: numOr('llm-retries', 2),
@@ -1597,8 +1648,7 @@ function wire() {
   };
   const refreshTalkLabel = () => {
     const tmin = Number($('dj-talk-min').value), tmax = Number($('dj-talk-max').value);
-    $('talk-val').textContent = (tmax === 0 && tmin === 0) ? 'never'
-      : `${Math.min(tmin, tmax)}–${Math.max(tmin, tmax)}`;
+    $('talk-val').textContent = talkRangeLabel(tmin, tmax);
   };
   const refreshSentLabel = () => {
     const smin = Number($('dj-sent-min').value), smax = Number($('dj-sent-max').value);
@@ -1691,7 +1741,9 @@ async function init() {
   // Run the data loaders concurrently, but don't let one failing loader
   // abort the rest (and thereby the WebSocket + live status).
   await Promise.all([
-    safe(loadGenres()), safe(loadDecades()), safe(loadTracks('')),
+    // Start from the SAVED search term, not an empty one: the queue follows
+    // playback.search, so the list must show the same subset the station plays.
+    safe(loadGenres()), safe(loadDecades()), safe(loadTracks(savedSearch())),
     safe(loadQueue()), safe(loadPresets()), safe(loadHistory()),
     safe(loadHealth()), safe(loadPrograms()), safe(loadLLMConfig()),
     safe(loadLoudness()), safe(loadCacheStats()), safe(loadArtistOptions()),

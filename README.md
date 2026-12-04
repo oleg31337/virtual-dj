@@ -368,6 +368,65 @@ dead-air knobs that sit under it. The port field sets both the listen port and t
 published port — in the bundled container the listen port must stay `8008`, so
 change the host-side mapping with `ICECAST_PORT` in `.env` instead.
 
+## Exposing the station to the internet
+
+The station is built to be listened to from outside the LAN, and that changes
+what has to be protected. Two surfaces exist, and they have different rules:
+
+| Surface | What it is | Protection |
+|---|---|---|
+| **Audio** — the Icecast mount (`:8008/<mount>`) and `/stream.mp3` | the radio | none by design (that is the point) |
+| **Control** — the web UI, `/api/*`, `/ws` | rewrites the config, rescans, spends LLM/TTS work, reads the library | `VDJ_AUTH_PASSWORD` |
+
+Set the password before you open the port:
+
+```bash
+# .env
+VDJ_AUTH_PASSWORD=<something long>
+VDJ_AUTH_USER=admin          # optional
+```
+
+With it set, everything except `/stream.mp3` and `/api/health` answers `401` until
+the browser has been given the credentials once (HTTP Basic — the browser caches
+them and sends them on every request, including `<audio>` and the WebSocket, so
+the UI keeps working). Scripts can use `Authorization: Bearer <password>`.
+Repeated wrong attempts are rate-limited per address (20/min, then `429`).
+Leaving it unset keeps the old LAN-only behaviour: no password, no change.
+
+Other protections that apply whether or not a password is set:
+
+- **Icecast passwords are generated, not defaulted.** `icecast.source_password`
+  and `icecast.admin_password` used to be `hackme`/`admin` — published
+  credentials, on a port that is usually exposed. If nothing is configured, the
+  app now mints a random password on first boot and keeps it in
+  `data/config.json`, so the relay, the rendered `icecast.xml` and the metadata
+  client always agree (a container rebuild does not change it). Set
+  `ICECAST_SOURCE_PASSWORD` / `ICECAST_ADMIN_PASSWORD` in `.env` to choose your
+  own. `GET /api/config` shows them as `***`.
+- **Listener ceilings.** `stream.max_listeners` (default 100) caps simultaneous
+  `/stream.mp3` connections; `icecast.max_listeners` (default 100) is rendered
+  into the mount. `0` disables the ceiling.
+- **`?internal=1` is loopback-only.** That flag marks the app's own relay so it
+  does not count as an audience; a remote client passing it would be invisible to
+  the presence watcher, so it is ignored off-loopback.
+- **Request ceilings:** 1000 rows per list endpoint, 2000 queued items, 500
+  tracks per enqueue, 2000 characters per speech preview.
+- **No server-side request forgery.** The LLM card probes a URL on the server;
+  only `http(s)` targets are accepted, credentials-in-URL and link-local /
+  metadata addresses (`169.254.169.254`) are refused.
+- **Library scans are confined.** A scan target must exist, be a directory, and
+  not be a system path (`/`, `/proc`, `/etc`, …) — a scan removes rows for files
+  no longer under its root, so a stray `/` used to rescope the whole library.
+- **Security headers** on every response (`nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Permissions-Policy`), plus a strict CSP on the
+  HTML (`script-src 'self'`).
+
+Reverse-proxy notes: terminate TLS in front of the app and pass it through
+unchanged; publish only the port you actually need (a listener-only setup needs
+the Icecast port, not `8420`); and if Icecast is reachable from the internet,
+block `/admin/*` at the proxy — Icecast's admin interface lives on the same
+socket as the mount and can retitle or kill the source.
+
 ## If the music library is not mounted
 
 The app watches playback, not just the database: a queued file that cannot be

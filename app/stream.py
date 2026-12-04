@@ -91,6 +91,21 @@ def _as_number(value: Any, fallback: float) -> float:
         return fallback
 
 
+def _stream_format() -> tuple[int, int, int]:
+    """(bitrate_kbps, sample_rate, channels), tolerant of junk.
+
+    These used to be ``int(config.get(...))`` at four call sites, i.e. a
+    hand-edited/UI-saved "128k" raised ValueError inside ``_encode_args`` BEFORE
+    ``_play_file``'s try/except: the broadcast loop then discarded one queue item
+    per second forever, with no error in the UI and no failure-breaker backoff
+    (a silent station that looked healthy).
+    """
+    bitrate = int(config.number("stream.bitrate_kbps", 128, 8, 320))
+    rate = int(config.number("stream.sample_rate", 44100, 8000, 192000))
+    channels = int(config.number("stream.channels", 2, 1, 8))
+    return bitrate, rate, channels
+
+
 class FrameAligner:
     """Splits a raw byte feed into complete MPEG audio frames.
 
@@ -256,6 +271,11 @@ class Broadcaster:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._skip = threading.Event()
+        # A Skip that lands while NO process is running (the gap between items:
+        # pop_next + refill + a DJ-break hand-off) has nothing to kill, and
+        # _play_file clears _skip when it starts the next item — so the click was
+        # silently lost. Remember it here and consume it in _run.
+        self._skip_pending = threading.Event()
         self._paused = threading.Event()
         self._proc: subprocess.Popen | None = None
         # Presence watcher (app/listeners.py), attached at startup so state()
@@ -341,6 +361,22 @@ class Broadcaster:
         with self._lock:
             return sum(1 for listener in self._listeners.values() if listener.audience)
 
+    def connection_count(self) -> int:
+        """Every open /stream.mp3 connection, the app's own relay included."""
+        with self._lock:
+            return len(self._listeners)
+
+    def under_limit(self, limit: int) -> bool:
+        """True when another listener may connect (``limit`` <= 0 = unlimited).
+
+        Each connection costs a socket, a task and a bounded buffer, so an
+        internet-reachable port needs a ceiling; without one, opening thousands
+        of connections is a trivial way to exhaust the box.
+        """
+        if limit <= 0:
+            return True
+        return self.connection_count() < limit
+
     def on_listeners_changed(self, callback: Callable[[], None]) -> None:
         """Called when a listener connects or leaves (never on a track change).
 
@@ -395,6 +431,10 @@ class Broadcaster:
                 proc.kill()
             except OSError:
                 pass
+        else:
+            # Between items: nothing to kill, so remember the request for the
+            # item that is about to start (see _run).
+            self._skip_pending.set()
 
     def pause(self) -> None:
         """Pause = broadcast silence, keeping every client connected."""
@@ -445,9 +485,7 @@ class Broadcaster:
         return f"silencedetect=noise={threshold}dB:d={probe:g}"
 
     def _encode_args(self, path: str, gain_db: float | None = None) -> list[str]:
-        bitrate = int(config.get("stream.bitrate_kbps", 128))
-        rate = int(config.get("stream.sample_rate", 44100))
-        channels = int(config.get("stream.channels", 2))
+        bitrate, rate, channels = _stream_format()
         filters = [self._gain_filter(gain_db)]
         silence = self._silence_filter()
         if silence:
@@ -471,7 +509,7 @@ class Broadcaster:
         ]
 
     def _bytes_per_second(self) -> float:
-        return int(config.get("stream.bitrate_kbps", 128)) * 1000.0 / 8.0
+        return _stream_format()[0] * 1000.0 / 8.0
 
     def _silence_frames(self) -> bytes:
         """One second of MP3 silence as whole frames, cached per format.
@@ -481,9 +519,7 @@ class Broadcaster:
         partial frame, and the format follows the stream config, so changing
         bitrate/sample rate re-encodes instead of mixing formats.
         """
-        bitrate = int(config.get("stream.bitrate_kbps", 128))
-        rate = int(config.get("stream.sample_rate", 44100))
-        channels = int(config.get("stream.channels", 2))
+        bitrate, rate, channels = _stream_format()
         key = (bitrate, rate, channels)
         if self._silence is not None and self._silence_key == key:
             return self._silence
@@ -898,9 +934,7 @@ class Broadcaster:
 
     def _idle_tone(self) -> None:
         """Broadcast a short silence when the library yields nothing."""
-        bitrate = int(config.get("stream.bitrate_kbps", 128))
-        rate = int(config.get("stream.sample_rate", 44100))
-        channels = int(config.get("stream.channels", 2))
+        bitrate, rate, channels = _stream_format()
         args = [
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
             "-f", "lavfi", "-i",
@@ -976,6 +1010,15 @@ class Broadcaster:
                     self._idle_tone()
                     continue
                 track, dj_break, program = nxt
+
+                # A Skip pressed during the gap between items: apply it to the
+                # item it was aimed at instead of losing it (and do NOT count it
+                # as a failed play — the breaker must stay for real failures).
+                if self._skip_pending.is_set():
+                    self._skip_pending.clear()
+                    self._skip.clear()
+                    log.info("skip consumed before the next item")
+                    continue
 
                 if dj_break and dj_break.get("audio_path"):
                     self._play_file(
@@ -1083,6 +1126,10 @@ class Broadcaster:
         return {
             "kind": now.get("kind"),
             "track": now.get("track"),
+            # The theme being aired. The web UI's "ON AIR · Rock (genre)" badge
+            # reads this key; without it the badge was permanently hidden even
+            # though the program travelled all the way from the scheduler.
+            "program": now.get("program"),
             "dj_text": dj_text,
             "elapsed": elapsed,
             "duration": now.get("duration"),
@@ -1103,8 +1150,10 @@ class Broadcaster:
             "icecast": {
                 "enabled": bool(config.get("icecast.enabled", False)),
                 "mount": config.get("icecast.mount", "virtualdj"),
-                "public_port": int(config.get("icecast.public_port", 8008)),
+                "public_port": int(config.number("icecast.public_port", 8008, 1, 65535)),
                 "public_host": config.get("icecast.public_host", "") or "",
+                # "" = the UI follows its own page protocol.
+                "public_scheme": config.get("icecast.public_scheme", "") or "",
             },
         }
 

@@ -35,8 +35,10 @@ _ADMIN_USER = "admin"
 
 
 def _admin_password() -> str:
-    # Empty (compose forwards an unset var as "") falls back to the default.
-    return config.env_str("VDJ_ICECAST_ADMIN_PASSWORD", "admin")
+    # Same value the rendered icecast.xml carries: configured, or generated once
+    # and persisted (see config.secret). The old "admin" default let anyone who
+    # reached the Icecast port retitle or kill the stream.
+    return config.secret("icecast.admin_password")
 
 
 def build_title(meta: dict[str, Any]) -> str | None:

@@ -854,3 +854,35 @@ def test_the_aligner_slices_mpeg2_streams_whole():
     frame = bytes([0xFF, 0xF2, 0x80, 0x00]) + b"\x00" * 204  # 208 bytes
     out = stream_mod.FrameAligner().feed(frame * 3 + b"\x00\x00")
     assert len(out) == 208 * 3          # three whole frames, no partial tail
+
+
+def test_state_reports_the_program_being_aired():
+    """The UI's "ON AIR · <theme>" badge reads state()["program"].
+
+    Regression: the program travelled scheduler -> meta -> ``_now_playing`` but
+    was never copied into the state payload, so the badge in web/app.js could
+    never appear (it hid itself on every render).
+    """
+    b = Broadcaster()
+    program = {"kind": "genre", "label": "Rock"}
+    b._now_playing = {"kind": "track", "track": {"id": 1}, "program": program,
+                      "dj_text": None, "duration": 10.0}
+    assert b.state()["program"] == program
+    # No program (the flat shuffle) must stay None, not crash the renderer.
+    b._now_playing = {"kind": "track", "track": {"id": 1}, "program": None,
+                      "dj_text": None, "duration": 10.0}
+    assert b.state()["program"] is None
+
+
+def test_skip_pressed_between_items_is_not_lost():
+    """A Skip that lands while nothing is playing must still apply.
+
+    ``_play_file`` clears ``_skip`` when it starts an item, so a click during the
+    gap between items (pop_next + refill) used to be discarded and the song played
+    in full with no feedback.
+    """
+    b = Broadcaster()
+    b._proc = None            # exactly the "between items" state
+    b.skip()
+    assert b._skip.is_set()
+    assert b._skip_pending.is_set(), "the request must survive until the next item"

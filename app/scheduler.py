@@ -25,7 +25,18 @@ log = logging.getLogger(__name__)
 MAX_BREAK_ATTEMPTS = 3
 # The repeat window never shrinks below this while the library has anything to
 # play: repeating a song after 2 others is the minimum acceptable quality bar.
+def _as_int(value: Any) -> int | None:
+    """Best-effort int (a junk entry is dropped, never raised)."""
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 REPEAT_WINDOW_FLOOR = 2
+# Hard ceiling for a hand-built queue: the prefetch worker keeps refilling on
+# its own, so anything beyond this is a client asking the process to grow.
+MAX_QUEUE_ITEMS = 2000
 
 
 def _genre_matches(theme_genre: Any, term: Any) -> bool:
@@ -52,6 +63,12 @@ def _artist_run_settings() -> int:
 class Scheduler:
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        # Serializes refill(): it snapshots the queue to build its do-not-repeat
+        # set and only re-takes _lock when appending, so the broadcast thread and
+        # the look-ahead thread could both work from the same pre-append snapshot
+        # and enqueue the SAME tracks twice into one queue (measured: 40 queued,
+        # 30 unique). Separate from _lock, which is held briefly and re-entrant.
+        self._refill_lock = threading.Lock()
         self._queue: list[dict[str, Any]] = []
         self._prepared: dict[int, dict[str, Any]] = {}   # queue item uid -> break
         self._attempts: dict[int, int] = {}              # uid -> failed attempts
@@ -158,6 +175,14 @@ class Scheduler:
         window = library.repeat_window()
         if window <= 0:
             return [0]
+        if window < REPEAT_WINDOW_FLOOR:
+            # A window tighter than the floor is still a real request ("do not
+            # repeat the song that just played"); honour it. Without this the
+            # loop below never runs, ``ladder[-1]`` raised IndexError and the
+            # queue could never be refilled — the station went silent. (The web
+            # UI's slider steps by 10, but PUT /api/config and a hand-edited
+            # config.json both accept 1.)
+            return [window, 0]
         ladder: list[int] = []
         current = window
         while current >= REPEAT_WINDOW_FLOOR:
@@ -255,12 +280,12 @@ class Scheduler:
         # coerce any leftover saved value so it degrades to genre grouping.
         if strategy not in ("genre", "artist", "decade"):
             strategy = "genre"
-        limit = max(1, int(prog.get("limit", 20) or 20))
+        limit = max(1, _as_int(prog.get("limit", 20)) or 20)
         search = playback.get("search", "") or ""
         genres_filter = playback.get("genres") or None
         artists_filter = playback.get("artists") or None
-        decades_filter = [int(d) for d in (playback.get("decades") or [])
-                          if str(d).strip() != ""]
+        decades_filter = [d for d in (_as_int(x) for x in (playback.get("decades") or []))
+                          if d is not None]
         excludes = library.program_exclusions()
 
         themes = library.program_selection(strategy, size, limit)["themes"]
@@ -475,6 +500,10 @@ class Scheduler:
         (programs) with a DJ break announcing each vibe switch; otherwise it is
         a flat shuffle.
         """
+        with self._refill_lock:
+            return self._refill_locked(count)
+
+    def _refill_locked(self, count: int = 20) -> int:
         playback = config.get("playback", {}) or {}
         program_enabled = bool((playback.get("program") or {}).get("enabled", False))
         # Try the configured repeat window first and only relax it if the
@@ -497,7 +526,7 @@ class Scheduler:
         """One refill attempt with a given repeat window (0 = no window)."""
         if program_enabled:
             prog = playback.get("program") or {}
-            size = max(2, int(prog.get("size", 6)))
+            size = max(2, _as_int(prog.get("size", 6)) or 6)
             strategy = str(prog.get("strategy", "genre"))
             # Programs are not all the same length any more (a program scales
             # with its theme's track count), so ask for enough programs to cover
@@ -530,7 +559,11 @@ class Scheduler:
             "search": playback.get("search", "") or "",
             "genres": playback.get("genres") or None,
             "artists": playback.get("artists") or None,
-            "decades": [int(d) for d in (playback.get("decades") or [])] or None,
+            # Tolerant parse: the library has the same helper, and a single
+            # non-numeric entry (["90s"], an older UI's strings) used to raise
+            # ValueError straight out of refill -> silent station.
+            "decades": [d for d in (_as_int(x) for x in (playback.get("decades") or []))
+                        if d is not None] or None,
             "limit": fetch,
             "random_order": bool(playback.get("shuffle", True)),
             **excludes,
@@ -614,6 +647,12 @@ class Scheduler:
         added = 0
         with self._lock:
             for track_id in track_ids:
+                # A hand-built queue has no natural bound: every enqueue appends,
+                # and the prefetch worker only ever adds more on top. Beyond the
+                # ceiling the request is truncated rather than allowed to grow
+                # the process (and the UI's queue panel) without limit.
+                if len(self._queue) >= MAX_QUEUE_ITEMS:
+                    break
                 track = library.get_track(int(track_id))
                 if not track:
                     continue

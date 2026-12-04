@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import threading
+import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -12,7 +16,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import config, db, dj, library, websearch, ai_meta, tts_client
+from . import config, db, dj, library, netguard, websearch, ai_meta, tts_client
+from . import auth
 from . import icecast as icecast_mod
 from . import icecast_server as icecast_server_mod
 from . import listeners
@@ -25,6 +30,17 @@ log = logging.getLogger(__name__)
 
 _ws_clients: set[WebSocket] = set()
 _loop: asyncio.AbstractEventLoop | None = None
+
+# Ceiling for any endpoint that can return "the whole library" in one response.
+_MAX_ROWS = 1000
+# A spoken line is a couple of sentences; anything longer is either a mistake or
+# an attempt to make the server synthesize a novel (the TTS render is expensive).
+_MAX_PREVIEW_CHARS = 2000
+# Icecast restarts disconnect every external player for a moment; don't let a
+# script (or a stuck button) do it in a loop.
+_ICECAST_RESTART_COOLDOWN_S = 20.0
+_icecast_restart_lock = threading.Lock()
+_icecast_last_restart = 0.0
 
 
 def _push_state(state: dict[str, Any]) -> None:
@@ -93,6 +109,60 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Virtual DJ", version="1.0.0", lifespan=lifespan)
+
+
+# --- access control + response headers -------------------------------------
+#
+# The audio is meant to be public (that is the station); the control API is not.
+# `auth` gates everything outside its small public allowlist when a password is
+# configured, and adds brute-force friction. Unset password = no change from the
+# LAN-only behaviour this app shipped with.
+
+_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "media-src 'self' blob:; "
+    "connect-src 'self' ws: wss:; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'"
+)
+
+
+def _with_security_headers(response: Response) -> Response:
+    headers = response.headers
+    headers.setdefault("X-Content-Type-Options", "nosniff")
+    headers.setdefault("X-Frame-Options", "DENY")
+    headers.setdefault("Referrer-Policy", "no-referrer")
+    headers.setdefault("Permissions-Policy",
+                       "geolocation=(), microphone=(), camera=()")
+    # Only HTML can execute anything; the stream and JSON responses skip CSP so a
+    # player's media request is never touched by a document policy.
+    ctype = headers.get("content-type", "")
+    if ctype.startswith("text/html"):
+        headers.setdefault("Content-Security-Policy", _CSP)
+    return response
+
+
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+
+@app.middleware("http")
+async def _guard(request: Request, call_next):
+    # CSRF: a page on any other site can POST here with `mode: "no-cors"` and no
+    # preflight (a bodyless POST is a "simple" request), which used to be enough
+    # to pause the station or rewrite the config. Browsers label the origin of
+    # every request in Sec-Fetch-Site; non-browser clients (curl, players) send
+    # no such header and are unaffected.
+    if (request.method in _MUTATING_METHODS
+            and request.headers.get("sec-fetch-site") == "cross-site"):
+        return _with_security_headers(JSONResponse(
+            {"detail": "cross-site state changes are not allowed"}, status_code=403))
+    response = await auth.enforce(request, call_next)
+    return _with_security_headers(response)
+
 
 
 # --- stream ----------------------------------------------------------------
@@ -214,14 +284,30 @@ async def stream_mp3(request: Request):
 
     ``?internal=1`` is the app's own Icecast relay reading this stream: it gets
     the same audio but is not counted as somebody listening (see
-    app/listeners.py — presence drives the auto-pause).
+    app/listeners.py — presence drives the auto-pause). The flag is honoured
+    ONLY for loopback clients: otherwise a remote listener could pass it, stay
+    invisible to the presence watcher (the station keeps encoding to an empty
+    room) and dodge the listener ceiling below.
     """
-    internal = bool(request.query_params.get("internal"))
+    client_host = getattr(request.client, "host", "") or ""
+    internal = bool(request.query_params.get("internal")) and client_host in (
+        "127.0.0.1", "::1", "localhost")
+
+    if not internal and not BROADCASTER.under_limit(
+            int(config.number("stream.max_listeners", 100, 0))):
+        raise HTTPException(
+            status_code=503,
+            detail="the station has reached its listener limit",
+            headers={"Retry-After": "60"},
+        )
+
     listener = BROADCASTER.add_listener(audience=not internal)
     return _RawStreamResponse(
         listener,
         config.get("stream.station_name", "Virtual DJ"),
-        int(config.get("stream.bitrate_kbps", 128)),
+        # Tolerant read: this is the icy-br header, and a junk "128k" here used
+        # to 500 every stream request (the broadcaster itself is fine).
+        int(config.number("stream.bitrate_kbps", 128, 8, 320)),
     )
 
 
@@ -240,7 +326,10 @@ def api_status():
         "library": library.library_stats(),
         "scan": library.STATUS.snapshot(),
         "loudness": loudness.ANALYZER.status(),
-        "config": config.load_config(),
+        # redacted(): this payload embeds the whole config, and GET /api/status is
+        # as reachable as anything else on the port (the Icecast passwords live in
+        # that dict).
+        "config": config.redacted(),
     }
 
 
@@ -340,9 +429,21 @@ def api_icecast_restart():
     the Icecast port / mount / hostname. The managed server re-renders
     icecast.xml (new port) and rebinds; the pusher reconnects to the new port.
     No-op (returns started=False) when Icecast delivery is disabled.
+
+    A restart SIGTERMs the daemon and reconnects the relay, which disconnects
+    every external player for a moment. A hammered or scripted endpoint would
+    therefore make the public stream unusable, so consecutive restarts are
+    rate-limited; the caller is told it was skipped rather than lied to.
     """
     if not config.get("icecast.enabled", False):
         return {"ok": True, "started": False, "note": "icecast disabled"}
+    global _icecast_last_restart
+    with _icecast_restart_lock:
+        now = time.monotonic()
+        if now - _icecast_last_restart < _ICECAST_RESTART_COOLDOWN_S:
+            return {"ok": True, "started": False,
+                    "note": "restarted moments ago — cooling down"}
+        _icecast_last_restart = now
     # Ensure the supervisor thread is running (it launches from latest config
     # if Icecast was just enabled at runtime), then restart the daemon so a
     # changed port/mount takes effect.
@@ -356,6 +457,16 @@ def api_icecast_restart():
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
+    # The handshake is a plain HTTP request, so the browser attaches the Basic
+    # credentials it already cached for this origin; scripts can pass ?token=.
+    # Without this, the live state (now playing, queue, library counts) would
+    # stay readable even with a password configured.
+    if auth.enabled():
+        header_ok = auth.authorize_header(ws.headers.get("authorization"))
+        token = ws.query_params.get("token", "")
+        if not (header_ok or (token and auth.authorize_header(f"Bearer {token}"))):
+            await ws.close(code=1008)  # policy violation
+            return
     await ws.accept()
     _ws_clients.add(ws)
     try:
@@ -367,8 +478,10 @@ async def websocket_endpoint(ws: WebSocket):
                 await ws.send_json({"type": "state", "data": BROADCASTER.state()})
     except WebSocketDisconnect:
         pass
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - never let one socket kill the app
+        # Logged: a UI that stops updating used to leave nothing in the log at
+        # all (a state()/serialisation bug looked exactly like a dead client).
+        log.debug("websocket client dropped: %s: %s", type(exc).__name__, exc)
     finally:
         _ws_clients.discard(ws)
 
@@ -381,9 +494,35 @@ class ScanRequest(BaseModel):
     use_web: bool | None = None
 
 
+# Directories a scan must never walk: a scan REMOVES rows for files that are no
+# longer under the root it scanned, so a stray "/" or a pseudo-filesystem would
+# rescope (and empty) the library in one request.
+_BLOCKED_SCAN_ROOTS = frozenset({
+    "/", "/proc", "/sys", "/dev", "/run", "/etc", "/boot", "/root", "/usr",
+})
+
+
+def _require_scan_dir(path: str) -> str:
+    """Validate a scan target; returns the resolved path or raises 400."""
+    raw = (path or "").strip()
+    if not raw:
+        raise HTTPException(400, "no music folder given")
+    candidate = Path(raw).expanduser()
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise HTTPException(400, f"music folder {raw!r} is not reachable: {exc}") from exc
+    if not resolved.is_dir():
+        raise HTTPException(400, f"music folder {raw!r} is not a directory")
+    if str(resolved) in _BLOCKED_SCAN_ROOTS:
+        raise HTTPException(400, f"refusing to scan {resolved}: that is a system path")
+    return str(resolved)
+
+
 @app.post("/api/library/scan")
 def api_scan(req: ScanRequest):
     if req.music_dir:
+        _require_scan_dir(req.music_dir)
         config.save_config({"music_dir": req.music_dir})
     return library.scan_in_background(req.music_dir, req.full, req.use_web)
 
@@ -453,13 +592,28 @@ def api_tracks(search: str = "", genre: str = "", artist: str = "",
                decade: str = "", decades: str = "",
                limit: int = 200, offset: int = 0):
     """The Library browser's track list, narrowed by the card's selection."""
+    def _ints(raw: str) -> list[int]:
+        out: list[int] = []
+        for chunk in raw.split(","):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            try:
+                out.append(int(chunk))
+            except ValueError:
+                raise HTTPException(400, f"not a number: {chunk!r}") from None
+        return out
+
     return library.query_tracks(
         search=search,
         genres=[g for g in genre.split(",") if g] or None,
         artists=[a for a in artist.split(",") if a] or None,
-        decade=int(decade) if decade.strip() else None,
-        decades=[int(d) for d in decades.split(",") if d.strip()] or None,
-        limit=limit, offset=offset,
+        decade=_ints(decade)[0] if decade.strip() else None,
+        decades=_ints(decades) or None,
+        # A public port must not be able to ask for the whole library in one
+        # response (this used to accept any limit, including millions).
+        limit=max(1, min(int(limit), _MAX_ROWS)),
+        offset=max(0, int(offset)),
     )
 
 
@@ -473,11 +627,15 @@ class EnqueueRequest(BaseModel):
 
 @app.get("/api/queue")
 def api_queue(limit: int = 50):
-    return SCHEDULER.peek(limit)
+    return SCHEDULER.peek(max(1, min(int(limit), _MAX_ROWS)))
 
 
 @app.post("/api/queue")
 def api_enqueue(req: EnqueueRequest):
+    # Bound the request itself: a huge list is a cheap way to burn CPU on
+    # per-track lookups, whatever the queue ceiling does with it.
+    if len(req.track_ids) > 500:
+        raise HTTPException(413, "too many tracks in one request (limit 500)")
     if req.replace:
         added = SCHEDULER.replace(req.track_ids)
     else:
@@ -550,7 +708,10 @@ def api_cache_clean():
 
 @app.get("/api/config")
 def api_get_config():
-    return config.load_config()
+    # Secrets (Icecast source/admin passwords) are masked: this endpoint is
+    # reachable from whatever host can reach the port, and a leak here is the
+    # ability to publish over — or kick — the owner's own mount.
+    return config.redacted()
 
 
 @app.put("/api/config")
@@ -558,6 +719,22 @@ async def api_put_config(request: Request):
     patch = await request.json()
     if not isinstance(patch, dict):
         raise HTTPException(400, "config patch must be an object")
+    # The UI round-trips what GET /api/config returned, masked secrets included;
+    # writing "***" back over a real password would break the relay.
+    patch = config.strip_redacted(patch)
+    # A base_url is fetched by the server (LLM card), so validate its shape on the
+    # way in as well as on the way out — a stored `file://` URL is never OK.
+    base_url = (patch.get("llm") or {}).get("base_url")
+    if isinstance(base_url, str) and base_url.strip():
+        try:
+            netguard.check_outbound_url(base_url)
+        except netguard.UnsafeURLError as exc:
+            raise HTTPException(422, f"llm.base_url rejected: {exc}") from exc
+    # A junk scheme would be rendered into the external URL the user copies into
+    # a player; accept only the three meaningful values.
+    scheme = (patch.get("icecast") or {}).get("public_scheme")
+    if scheme not in (None, "", "http", "https"):
+        raise HTTPException(422, "icecast.public_scheme must be '', 'http' or 'https'")
     unknown = config.unknown_paths(patch)
     if unknown:
         # Loudly refuse instead of storing a key nothing reads: the UI would show
@@ -667,6 +844,24 @@ class VoiceInstallRequest(BaseModel):
     voices: list[str] | None = None
 
 
+# Voice ids are engine-defined tokens ("M2", "ru_RU-irina-medium"). Anything with
+# a slash or a dot-dot is a path, not a voice, and it would be pasted straight
+# into the TTS service's URL.
+_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _checked_voice_ids(ids: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for voice_id in ids:
+        text = (voice_id or "").strip()
+        if not text:
+            continue
+        if not _VOICE_ID_RE.match(text):
+            raise HTTPException(400, f"not a valid voice id: {text!r}")
+        cleaned.append(text)
+    return cleaned
+
+
 @app.post("/api/dj/voices/install")
 def api_dj_voices_install(req: VoiceInstallRequest):
     """Make voice(s) usable on the TTS service (downloads on demand).
@@ -677,12 +872,12 @@ def api_dj_voices_install(req: VoiceInstallRequest):
     from . import voices as voice_mgr
 
     if req.voice:
-        targets = [req.voice]
+        targets = _checked_voice_ids([req.voice])
     elif req.voices:
-        targets = list(req.voices)
+        targets = _checked_voice_ids(list(req.voices))
     else:
-        targets = [dj.effective_voice() or str(config.get("dj.voice") or "")]
-    targets = [t for t in targets if t]
+        targets = _checked_voice_ids(
+            [dj.effective_voice() or str(config.get("dj.voice") or "")])
     done = voice_mgr.install_voices(targets)
     tts_client.invalidate()
     return {
@@ -715,6 +910,12 @@ class PreviewRequest(BaseModel):
 def api_dj_preview(req: PreviewRequest):
     """Generate (and optionally speak) a DJ line without touching the stream."""
     text = (req.text or "").strip()
+    if len(text) > _MAX_PREVIEW_CHARS:
+        # The render costs a TTS call (and an LLM call when no text is given);
+        # an unbounded text field is a cheap way to burn the box's CPU.
+        raise HTTPException(
+            413, f"preview text is too long ({len(text)} chars, "
+                 f"limit {_MAX_PREVIEW_CHARS})")
     if text:
         # Same preparation the DJ's own lines get: numbers written out, Russian
         # stress marks normalised into the form the engine obeys — otherwise the
@@ -783,6 +984,14 @@ def api_apply_preset(name: str):
     payload = db.get_preset(name)
     if payload is None:
         raise HTTPException(404, "preset not found")
+    # A preset is user data stored earlier; PUT /api/config is strict about key
+    # names, so applying a preset must be too — otherwise an old preset (or one
+    # posted straight to /api/presets) reintroduces keys nothing reads, including
+    # privileged ones, and the UI showed them as applied.
+    unknown = config.unknown_paths(payload if isinstance(payload, dict) else {})
+    if unknown:
+        raise HTTPException(422, f"preset {name!r} carries unknown key(s): "
+                                 + ", ".join(unknown))
     updated = config.save_config(payload)
     SCHEDULER.clear()
     SCHEDULER.ensure_filled(10)
@@ -798,7 +1007,7 @@ def api_delete_preset(name: str):
 
 @app.get("/api/history")
 def api_history(limit: int = 50):
-    return db.recent_history(limit)
+    return db.recent_history(max(1, min(int(limit), _MAX_ROWS)))
 
 
 # --- static frontend -------------------------------------------------------

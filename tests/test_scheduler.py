@@ -272,3 +272,68 @@ def test_wrap_hands_out_unique_uids_under_concurrency():
         sys.setswitchinterval(interval)
     assert len(seen) == 1600
     assert len(set(seen)) == 1600, "duplicate queue uids handed out"
+
+
+def test_repeat_window_below_the_floor_does_not_break_the_ladder(music_dir, has_ffmpeg):
+    """A 1-song window is a valid request, not an IndexError.
+
+    The ladder used to be built with `while current >= REPEAT_WINDOW_FLOOR`, so
+    ``playback.repeat_window == 1`` produced an empty list and ``ladder[-1]``
+    raised inside refill — the queue could never fill again and the station went
+    silent. (The web slider steps by 10, but the API and a hand-edited
+    config.json both accept 1.)
+    """
+    from app import config
+
+    config.save_config({"playback": {"repeat_window": 1}})
+    assert Scheduler._repeat_ladder() == [1, 0]
+    # ...and the queue still fills with that setting in force.
+    sched = _fresh(music_dir)
+    assert sched.refill(10) > 0
+    assert len(sched.peek()) > 0
+
+
+def test_repeat_window_ladders_shrink_to_the_floor(music_dir, has_ffmpeg):
+    from app import config
+
+    config.save_config({"playback": {"repeat_window": 50}})
+    ladder = Scheduler._repeat_ladder()
+    assert ladder[0] == 50 and ladder[-1] == 0
+    assert all(a >= b for a, b in zip(ladder, ladder[1:]))  # monotonic
+    config.save_config({"playback": {"repeat_window": 0}})
+    assert Scheduler._repeat_ladder() == [0]
+
+
+def test_refill_is_serialized(music_dir, has_ffmpeg):
+    """Two producers must not build a queue from the same pre-append snapshot.
+
+    The broadcast thread (pop_next -> ensure_filled) and the look-ahead thread
+    (_prefetch_once -> ensure_filled) both call refill(). Without a mutex they
+    fetched from the same queue snapshot and enqueued the SAME tracks twice into
+    one queue (measured: 40 queued, 30 unique), defeating repeat_window and the
+    artist-spacing rule.
+    """
+    import threading
+    import time as _time
+
+    sched = _fresh(music_dir)
+    inside = []
+    peak = [0]
+    lock = threading.Lock()
+
+    def slow_refill(_count=10):
+        with lock:
+            inside.append(1)
+            peak[0] = max(peak[0], len(inside))
+        _time.sleep(0.15)          # widen the window the mutex has to close
+        with lock:
+            inside.pop()
+        return 0
+
+    sched._refill_locked = slow_refill     # the body the mutex protects
+    threads = [threading.Thread(target=sched.refill, args=(10,)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert peak[0] == 1, f"{peak[0]} refills ran concurrently"

@@ -209,7 +209,7 @@ def enrich_track(track: dict[str, Any], force: bool = False) -> dict[str, Any]:
     facts: dict[str, Any] = {}
     sources: list[str] = []
     headers = {"User-Agent": config.get("enrich.user_agent", "VirtualDJ/1.0")}
-    timeout = float(config.get("enrich.timeout_s", 15))
+    timeout = config.number("enrich.timeout_s", 15, 1, 120)
 
     try:
         with httpx.Client(timeout=timeout, headers=headers,

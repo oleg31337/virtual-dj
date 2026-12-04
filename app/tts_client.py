@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any
 
+from urllib.parse import quote
+
 import httpx
 
 from . import config
@@ -210,7 +212,9 @@ class TTSError(RuntimeError):
 
 def install_voice(voice_id: str) -> dict[str, Any]:
     """Ask the service to make a voice usable (downloads on demand)."""
-    resp = httpx.post(_url(f"/v1/voices/{voice_id}/install"),
+    # Quoted: an id that reached us from a request must never be able to walk
+    # the service's URL path (``../health``) instead of naming a voice.
+    resp = httpx.post(_url(f"/v1/voices/{quote(str(voice_id), safe='')}/install"),
                       timeout=INSTALL_TIMEOUT)
     if resp.status_code >= 400:
         raise TTSError(_detail(resp))

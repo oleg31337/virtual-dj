@@ -176,6 +176,12 @@
       <input type="number" id="icecast-port" min="1" max="65535" value="8008" />
       <span class="dim">Public host / URL</span>
       <input type="text" id="icecast-public-host" placeholder="auto (this page's host)" />
+      <span class="dim">Scheme</span>
+      <select id="icecast-scheme" title="Scheme used in the URL shown below">
+        <option value="">auto (this page)</option>
+        <option value="http">http</option>
+        <option value="https">https</option>
+      </select>
     </div>
     <h4 class="sub">Listeners &amp; dead air</h4>
     <p class="dim">Who counts as a listener, when the station stops, and when a

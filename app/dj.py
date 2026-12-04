@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from . import config, db, enrich, ru_numbers, tts_client
+from . import config, db, enrich, netguard, ru_numbers, tts_client
 
 log = logging.getLogger(__name__)
 
@@ -566,8 +566,10 @@ def _ask_llm(system_prompt: str, user_prompt: str) -> str:
     """
     base_url = str(config.get("llm.base_url", "")).rstrip("/")
     model = config.get("llm.model", "qwen3.5:9b")
-    timeout = float(config.get("llm.timeout_s", 120))
-    retries = int(config.get("llm.retries", 2))
+    # config.number(): a hand-edited "2m" used to raise out of generate_script,
+    # so no DJ break was ever prepared and the prefetch loop retried forever.
+    timeout = config.number("llm.timeout_s", 120, 5, 600)
+    retries = int(config.number("llm.retries", 2, 0, 5))
     for attempt in range(retries + 1):
         try:
             resp = httpx.post(
@@ -582,7 +584,7 @@ def _ask_llm(system_prompt: str, user_prompt: str) -> str:
                         {"role": "user", "content": user_prompt},
                     ],
                     "options": {
-                        "temperature": float(config.get("llm.temperature", 0.7)),
+                        "temperature": config.number("llm.temperature", 0.7, 0, 2),
                         "num_predict": 220,
                     },
                 },
@@ -763,7 +765,7 @@ def synthesize(text: str, voice: str | None = None,
     with tempfile.TemporaryDirectory() as tmpdir:
         wav_path = Path(tmpdir) / "dj.wav"
         wav_path.write_bytes(wav_bytes)
-        gain_db = float(config.get("dj.gain_db", 0.0))
+        gain_db = config.number("dj.gain_db", 0.0, -30, 30)
         filters = ["loudnorm=I=-16:TP=-1.5:LRA=11"]
         if abs(gain_db) > 0.01:
             filters.append(f"volume={gain_db}dB")
@@ -863,6 +865,12 @@ def list_ollama_models(base_url: str | None = None) -> dict[str, Any]:
     url = str(base_url or config.get("llm.base_url", "")).rstrip("/")
     if not url:
         return {"ok": False, "models": [], "error": "no base_url configured"}
+    # The browser can hand us any URL here; refuse the shapes that turn this
+    # endpoint into a request-forgery primitive (see app/netguard.py).
+    try:
+        netguard.check_outbound_url(url)
+    except netguard.UnsafeURLError as exc:
+        return {"ok": False, "models": [], "error": str(exc)}
     try:
         resp = httpx.get(f"{url}/api/tags", timeout=5)
         resp.raise_for_status()
@@ -883,9 +891,13 @@ def test_llm(base_url: str | None = None, model: str | None = None,
     """
     url = str(base_url or config.get("llm.base_url", "")).rstrip("/")
     model = model or config.get("llm.model", "qwen3.5:9b")
-    timeout = float(config.get("llm.timeout_s", 120))
+    timeout = config.number("llm.timeout_s", 120, 5, 600)
     if not url:
         return {"ok": False, "text": "", "model": model, "error": "no base_url configured"}
+    try:
+        netguard.check_outbound_url(url)
+    except netguard.UnsafeURLError as exc:
+        return {"ok": False, "text": "", "model": model, "error": str(exc)}
     try:
         resp = httpx.post(
             f"{url}/api/chat",
