@@ -20,12 +20,14 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import signal
 import socket
 import subprocess
 import threading
 import time
+import xml.etree.ElementTree as ElementTree
 from xml.sax.saxutils import escape as _xml_escape
 
 from . import config
@@ -44,6 +46,15 @@ _TMPL_CANDIDATES = (
 _RENDERED_PATH = "/tmp/icecast/icecast.xml"
 _LOGDIR = "/tmp/icecast"
 _PIDFILE = os.path.join(_LOGDIR, "icecast.pid")
+_ERROR_LOG = os.path.join(_LOGDIR, "error.log")
+
+# `<security><changeowner>` in the template decides which user the daemon runs
+# as after it forks. It matters here: `icecast2 -b` reads the config as root,
+# then drops to that user *before* opening its logs and pidfile.
+_CHANGEOWNER_RE = re.compile(
+    r"<changeowner>\s*<user>([^<]+)</user>\s*(?:<group>([^<]+)</group>)?",
+    re.IGNORECASE,
+)
 
 
 def _as_int(value: object, default: int) -> int:
@@ -128,6 +139,21 @@ class ManagedIcecast:
         raise FileNotFoundError(
             "icecast.xml.tmpl not found; looked in: " + ", ".join(_TMPL_CANDIDATES))
 
+    @staticmethod
+    def _validate(rendered: str) -> None:
+        """Fail loudly on a config icecast would reject at startup.
+
+        icecast parses with libxml, which is fatal on things the Python writer
+        happily emits: a double hyphen inside a comment, an unescaped ``&``, an
+        unclosed tag. Left to icecast, that surfaces as a daemon that exits with
+        no stderr and an empty reason; here it is one clear log line.
+        """
+        try:
+            ElementTree.fromstring(rendered)
+        except ElementTree.ParseError as exc:
+            log.error("rendered icecast config is not valid XML: %s", exc)
+            raise ValueError(f"invalid icecast.xml: {exc}") from exc
+
     def render_config(self) -> str:
         """Render icecast.xml from the app config. Returns the path written."""
         with open(self.template_path(), "r", encoding="utf-8") as fh:
@@ -144,12 +170,9 @@ class ManagedIcecast:
         stream_name = str(config.get("stream.station_name", "Virtual DJ"))
         max_listeners = int(config.number("icecast.max_listeners", 100, 0))
         max_clients = int(config.number("icecast.max_clients", 400, 1))
-        os.makedirs(_LOGDIR, exist_ok=True)
-        # Same reason: the log dir holds the access/error logs and this file.
-        try:
-            os.chmod(_LOGDIR, 0o700)
-        except OSError:
-            pass
+        # The log dir must be writable by the user icecast2 drops to, not just
+        # by us (see _prepare_logdir).
+        self._prepare_logdir(tmpl)
         rendered = tmpl
         for ph, val in (
             ("${ICECAST_SOURCE_PASSWORD}", source_password),
@@ -174,6 +197,7 @@ class ManagedIcecast:
             os.chmod(_RENDERED_PATH, 0o600)
         except OSError:
             pass
+        self._validate(rendered)
         log.info(
             "rendered icecast config -> %s (mount /%s, port %s)",
             _RENDERED_PATH, mount, port,
@@ -181,6 +205,92 @@ class ManagedIcecast:
         return _RENDERED_PATH
 
     # --- helpers -----------------------------------------------------------
+
+    @staticmethod
+    def _changeowner(tmpl: str) -> tuple[str | None, str | None]:
+        """The (user, group) icecast2 drops to after forking, from the template."""
+        match = _CHANGEOWNER_RE.search(tmpl)
+        if not match:
+            return None, None
+        user = match.group(1).strip() or None
+        group = (match.group(2) or "").strip() or None
+        return user, group
+
+    @staticmethod
+    def _logdir_mode(handover_attempted: bool, handed_over: bool) -> int:
+        """Permissions for the log dir: private unless the hand-over failed.
+
+        A directory the dropped user cannot write to is a dead mount, which is
+        worse than a permissive one -- so a failed hand-over (root, but the
+        changeowner user cannot be applied) falls back to sticky world-writable.
+        """
+        if handover_attempted and not handed_over:
+            return 0o1777
+        return 0o700
+
+    @classmethod
+    def _hand_over_logdir(cls, logdir: str, user: str, group: str | None) -> bool:
+        """Give the log dir (and stale logs) to the user icecast runs as."""
+        try:
+            shutil.chown(logdir, user=user, group=group)
+        except (OSError, LookupError) as exc:
+            log.warning(
+                "cannot give %s to %s:%s (%s); leaving it world-writable",
+                logdir, user, group or "-", exc,
+            )
+            return False
+        # Logs from an earlier run are opened in append mode by the dropped
+        # user: root-owned 0600 files from a previous boot fail exactly like
+        # the directory did.
+        try:
+            names = os.listdir(logdir)
+        except OSError:
+            return True
+        for name in names:
+            if name.endswith(".log"):
+                try:
+                    shutil.chown(os.path.join(logdir, name), user=user, group=group)
+                except (OSError, LookupError):
+                    pass
+        return True
+
+    @classmethod
+    def _prepare_logdir(cls, tmpl: str) -> None:
+        """Create the log dir so the *dropped* icecast user can write to it.
+
+        `icecast2 -b` starts as root, reads icecast.xml, then switches to the
+        `<changeowner>` user BEFORE opening error.log / access.log / its pidfile.
+        A 0700 root-owned directory therefore kills the daemon at once -- it
+        cannot open its own logs, so it exits silently and the mount is simply
+        never there (no stderr, "failed to start:" with an empty reason).
+
+        So: hand the directory to that user and keep it private (0700). When we
+        are not root there is no privilege drop (icecast keeps our uid) and our
+        own ownership already works.
+        """
+        os.makedirs(_LOGDIR, exist_ok=True)
+        user, group = cls._changeowner(tmpl)
+        attempted = os.geteuid() == 0 and bool(user)
+        handed_over = False
+        if attempted:
+            handed_over = cls._hand_over_logdir(_LOGDIR, user, group)  # type: ignore[arg-type]
+        mode = cls._logdir_mode(attempted, handed_over)
+        try:
+            os.chmod(_LOGDIR, mode)
+        except OSError as exc:
+            log.warning("cannot set %s permissions to %o: %s", _LOGDIR, mode, exc)
+
+    @staticmethod
+    def _error_log_tail(limit: int = 600) -> str:
+        """The last lines icecast itself logged (our only clue for a silent exit)."""
+        try:
+            with open(_ERROR_LOG, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - 4000))
+                return fh.read().decode("utf-8", "replace").strip()[-limit:]
+        except OSError:
+            return ""
 
     @staticmethod
     def _is_listening(port: int, host: str = "127.0.0.1") -> bool:
@@ -288,9 +398,15 @@ class ManagedIcecast:
                         tail = proc.stderr.read() or b""
                     except OSError:
                         pass
+                # `icecast2 -b` forks before it fails, so its stderr is usually
+                # empty and the real reason (an unwritable log dir, a bad
+                # element, a port already bound) only lands in its error.log.
+                reason = tail.decode("utf-8", "replace").strip()
+                detail = self._error_log_tail()
                 log.warning(
-                    "icecast server failed to start: %s",
-                    tail.decode("utf-8", "replace").rstrip()[:600],
+                    "icecast server failed to start: %s%s",
+                    (reason or "(no stderr -- daemonized)"),
+                    f" | icecast log: {detail}" if detail else "",
                 )
                 # `_wait_listening` returns False when a stop was requested
                 # mid-start, and `icecast2 -b` may already have forked the

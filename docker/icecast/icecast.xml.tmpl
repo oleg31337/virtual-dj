@@ -1,9 +1,12 @@
 <!-- Rendered from the app's data/config.json by app/icecast_server.py.
-     Placeholders: ${ICECAST_SOURCE_PASSWORD}, ${ICECAST_ADMIN_PASSWORD},
-     ${ICECAST_RELAY_PASSWORD}, ${ICECAST_PORT}, ${ICECAST_HOSTNAME},
-     ${ICECAST_MOUNT}, ${ICECAST_STREAM_NAME}. The structure mirrors the Debian
-     icecast2 default (which accepts MP3 sources); the <security><changeowner>
-     block lets icecast2 -b drop to nobody so MP3 mounts serve correctly. -->
+     NOTE: this comment must never name the placeholders as literal tokens
+     (they are substituted everywhere in the file, so a generated password would
+     land here: a secret in a comment, and an XML-parse error the moment it
+     contains a double hyphen, which kills icecast at startup).
+     Values injected: source/admin/relay password, port, hostname, mount,
+     stream name. The structure mirrors the Debian icecast2 default (which
+     accepts MP3 sources); the <security><changeowner> block lets icecast2 -b
+     drop to nobody so MP3 mounts serve correctly. -->
 <icecast>
   <location>Virtual DJ</location>
   <admin>dj@virtual-dj.local</admin>

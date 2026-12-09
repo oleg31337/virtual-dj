@@ -76,8 +76,10 @@ COPY run.sh ./
 COPY docker/icecast/icecast.xml.tmpl /app/icecast.xml.tmpl
 
 # Mutable runtime dirs. We run as root (so icecast2 -b can changeowner to
-# nobody), but icecast writes its logs to /tmp/icecast which must be world-
-# writable for the dropped 'nobody' user.
+# nobody), but icecast writes its logs to /tmp/icecast *after* dropping to that
+# unprivileged user. The image creates it world-writable as a safe default; at
+# startup the app hands the directory (and any stale logs) to the changeowner
+# user and locks it to 0700, which keeps it private without starving the daemon.
 RUN mkdir -p /data /tmp/icecast \
     && chmod 1777 /tmp/icecast
 
