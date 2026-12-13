@@ -42,6 +42,8 @@
     "sent_min": 1,
     "sent_max": 3,
     "style": "warm, witty late-night radio host",
+    "crossfade_s": 0.5,
+    "_crossfade_s": "Seconds of overlap at a DJ boundary: the song runs into the first words, and the last words into the next song (0 = the DJ waits for the music to stop). Song-to-song overlap is stream.crossfade_s, in the Streaming card.",
     "voice": "M2",
     "_voice_note": "M2 is Supertonic 3's most natural Russian style (the station owner's pick after listening to all ten); every style speaks English too. Any id the service lists works — pick it in the DJ card.",
     "language": "ru",
@@ -65,7 +67,9 @@
     "bitrate_kbps": 128,
     "sample_rate": 44100,
     "channels": 2,
-    "station_name": "Virtual DJ"
+    "station_name": "Virtual DJ",
+    "crossfade_s": 2.0,
+    "_crossfade_s": "Seconds of overlap between one song and the next, mixed equal-power so the level does not dip (0 = a hard cut). The outgoing tail is only cut when its real length has been measured, so a file with a lying VBR header plays to its end instead of being truncated. DJ boundaries use dj.crossfade_s."
   },
 
   "loudness": {

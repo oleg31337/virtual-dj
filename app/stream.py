@@ -12,7 +12,9 @@ Winamp, VLC, Sonos and every other Icecast-compatible client expect.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import queue
 import re
 import shutil
@@ -71,6 +73,9 @@ KEEPALIVE_TICK_S = 0.25
 # decides when a silence is long enough — which keeps the decision independent
 # of how far the encoder has decoded ahead of the air.
 SILENCE_PROBE_MIN_S = 2.0
+# Longest overlap the crossfade controls accept. Beyond ~12 s a "crossfade" is
+# two songs playing at once, and the incoming head is longer than most intros.
+CROSSFADE_MAX_S = 12.0
 # How often the silence monitor looks at the encoder's stderr.
 SILENCE_POLL_S = 0.2
 _SILENCE_START_RE = re.compile(r"silence_start:\s*(-?[\d.]+)")
@@ -89,6 +94,39 @@ def _as_number(value: Any, fallback: float) -> float:
         return float(value)
     except (TypeError, ValueError):
         return fallback
+
+
+# One MP3 frame is 1152 samples in every layer-III mode this app produces, so a
+# honest packet count converts to seconds without trusting the file header.
+MP3_FRAME_SAMPLES = 1152
+
+
+def _probe_seconds(path: str, timeout: float = 20.0) -> float | None:
+    """The real length of ``path`` in seconds, or None if it cannot be measured.
+
+    ``ffprobe -count_packets`` walks the actual MPEG frames instead of reading
+    the header, which is the only honest answer for a VBR file whose Xing header
+    is missing or wrong (mutagen's estimate can be minutes off; several files in
+    the station's own library are like that). Never raises: an unreadable or
+    unparseable file just has no known length, and the boundary plays as a cut.
+    """
+    try:
+        proc = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0",
+             "-count_packets", "-show_entries",
+             "stream=nb_read_packets,sample_rate", "-of", "json", path],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
+        )
+        payload = json.loads(proc.stdout or b"{}")
+        stream = (payload.get("streams") or [{}])[0]
+        packets = int(stream.get("nb_read_packets") or 0)
+        rate = int(stream.get("sample_rate") or 0)
+        if packets > 0 and rate > 0:
+            return packets * MP3_FRAME_SAMPLES / rate
+    except (OSError, ValueError, TypeError, IndexError,
+            subprocess.SubprocessError) as exc:
+        log.debug("could not measure %s: %s", path, exc)
+    return None
 
 
 def _stream_format() -> tuple[int, int, int]:
@@ -332,6 +370,18 @@ class Broadcaster:
         # track is audible). Written by the per-file silence monitor and read by
         # the broadcast loop, which owns the skip decision (see _silence_due).
         self._silence_start: float | None = None
+        # Trusted lengths for crossfades, keyed by (path, size, mtime) so a
+        # rescan that replaces a file is measured again instead of cut at its
+        # predecessor's length. Only ffprobe's packet count (and DJ clips, whose
+        # length the TTS service told us) goes in here -- never the catalogue's
+        # header estimate, which can be minutes off on a VBR file.
+        self._dur_lock = threading.Lock()
+        self._dur_cache: dict[tuple[str, int, int], float] = {}
+        self._dur_pending: set[str] = set()
+        # The tail this item left unplayed, waiting for the next item to fade
+        # into it: {"path", "offset", "fade", "prev_gain_db"}. Set only when the
+        # item was cut short on purpose for a crossfade.
+        self._handoff: dict[str, Any] | None = None
 
     # --- listener registry ------------------------------------------------
 
@@ -484,32 +534,181 @@ class Broadcaster:
         probe = min(SILENCE_PROBE_MIN_S, limit)
         return f"silencedetect=noise={threshold}dB:d={probe:g}"
 
-    def _encode_args(self, path: str, gain_db: float | None = None) -> list[str]:
+    def _align_filter(self) -> str:
+        """Force both sides of a crossfade onto the stream's own format.
+
+        ``acrossfade`` refuses inputs that differ in sample rate or layout, and
+        a library mixes 44.1/48 kHz stereo with mono rips: aligning each input
+        first means the filter only ever sees one format.
+        """
+        _bitrate, rate, channels = _stream_format()
+        layout = "stereo" if channels == 2 else "mono"
+        return (f"aresample={rate},"
+                f"aformat=sample_fmts=fltp:channel_layouts={layout}")
+
+    def _encode_args(self, path: str, gain_db: float | None = None,
+                     prelude: dict[str, Any] | None = None) -> list[str]:
+        """ffmpeg argv for one item, optionally opening with a crossfade.
+
+        With ``prelude`` the command takes two inputs: the last ``fade`` seconds
+        of the previous item and this file from its start, mixes them with
+        ``acrossfade`` (equal-power by default: no dip, no bump), and then plays
+        the rest of this file. Both inputs get the same treatment they would get
+        alone -- the song's measured gain or the DJ's dynamic chain -- so the
+        overlap is in the same level and format as the audio either side of it.
+        Dead-air detection stays on this file's own input, ahead of the gain
+        stage, so a quietly mastered track cannot look silent.
+        """
         bitrate, rate, channels = _stream_format()
-        filters = [self._gain_filter(gain_db)]
         silence = self._silence_filter()
-        if silence:
-            # Measure the SOURCE, ahead of the gain/loudnorm stage, so a track
-            # mastered quietly cannot look silent to us. silencedetect passes
-            # the audio through untouched.
-            filters.insert(0, silence)
         # silencedetect reports at INFO; with -loglevel error it would say
         # nothing at all. -nostats keeps the progress line (and the file it
         # writes to) out of it.
         level = "info" if silence else "error"
-        return [
+        head = [
             "ffmpeg", "-hide_banner", "-loglevel", level, "-nostats", "-nostdin",
-            "-i", path,
-            "-vn", "-map", "0:a:0",
-            "-af", ",".join(filters),
+        ]
+        tail = [
             "-c:a", "libmp3lame", "-b:a", f"{bitrate}k",
             "-ar", str(rate), "-ac", str(channels),
             "-f", "mp3", "-write_xing", "0", "-id3v2_version", "0",
             "pipe:1",
         ]
+        if prelude:
+            fade = float(prelude.get("fade") or 0.0)
+            offset = float(prelude.get("offset") or 0.0)
+            align = self._align_filter()
+            # A `-ss`-seeked MP3 tail is a frame or two short of the arithmetic,
+            # and acrossfade refuses an input shorter than `d` -- it then emits
+            # nothing at all (measured: an empty stream, not an error). Pad and
+            # trim to exactly `fade`: the real tail is kept untouched, and only a
+            # genuinely short tail gets silence appended.
+            tail_fit = (f"apad=pad_dur={fade:.3f},atrim=duration={fade:.3f},"
+                        f"asetpts=PTS-STARTPTS")
+            # The outgoing side gets exactly the treatment it had while it was
+            # playing (its own measured gain, or the DJ's dynamic chain), so the
+            # overlap does not step in level at the hand-off.
+            first = f"{tail_fit},{self._gain_filter(prelude.get('prev_gain_db'))},{align}"
+            second = [self._gain_filter(gain_db), align]
+            if silence:
+                # Measure the source, ahead of the gain stage (pass-through).
+                second.insert(0, silence)
+            chains = [
+                f"[0:a]{first}[xf0]",
+                f"[1:a]{','.join(second)}[xf1]",
+                f"[xf0][xf1]acrossfade=d={fade:.3f}:c1=tri:c2=tri[out]",
+            ]
+            return [
+                *head,
+                "-ss", f"{offset:.3f}", "-i", str(prelude.get("path")),
+                "-i", path,
+                "-filter_complex", ";".join(chains), "-map", "[out]",
+                *tail,
+            ]
+        filters = [self._gain_filter(gain_db)]
+        if silence:
+            # Measure the SOURCE, ahead of the gain/loudnorm stage, so a track
+            # mastered quietly cannot look silent to us. silencedetect passes
+            # the audio through untouched.
+            filters.insert(0, silence)
+        return [
+            *head,
+            "-i", path,
+            "-vn", "-map", "0:a:0",
+            "-af", ",".join(filters),
+            *tail,
+        ]
 
     def _bytes_per_second(self) -> float:
         return _stream_format()[0] * 1000.0 / 8.0
+
+    # --- crossfade --------------------------------------------------------
+
+    def _fade_settings(self) -> tuple[float, float]:
+        """(song -> song, anything involving the DJ) fade seconds; 0 = hard cut."""
+        song = _as_number(config.get("stream.crossfade_s", 2.0), 2.0)
+        dj_fade = _as_number(config.get("dj.crossfade_s", 0.5), 0.5)
+        return (min(CROSSFADE_MAX_S, max(0.0, song)),
+                min(CROSSFADE_MAX_S, max(0.0, dj_fade)))
+
+    @staticmethod
+    def _fade_for(prev_kind: str | None, next_kind: str | None,
+                  song: float, dj_fade: float) -> float:
+        """Which setting a boundary uses: an overlap with the DJ is its own knob.
+
+        A missing kind (nothing before, nothing after) means this is the edge of
+        the station's output, not a boundary between two items.
+        """
+        if not prev_kind or not next_kind:
+            return 0.0
+        if prev_kind == "dj" or next_kind == "dj":
+            return dj_fade
+        return song
+
+    def known_duration(self, path: str) -> float | None:
+        """A length we can trust for ``path``, or None if it has not been measured.
+
+        Deliberately never the catalogue's header estimate: a VBR file without a
+        Xing header reports a length that can be minutes off, and cutting a song
+        that far from its end would truncate real music. Only what ffprobe
+        actually counted (or a DJ clip, whose length the TTS service reported and
+        we rendered ourselves) is trusted.
+        """
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        key = (path, info.st_size, int(info.st_mtime))
+        with self._dur_lock:
+            cached = self._dur_cache.get(key)
+        return cached
+
+    def _remember_duration(self, path: str, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        try:
+            info = os.stat(path)
+        except OSError:
+            return
+        with self._dur_lock:
+            self._dur_cache[(path, info.st_size, int(info.st_mtime))] = seconds
+
+    def probe_duration(self, path: str, meta_duration: Any = None,
+                       trust_meta: bool = False) -> None:
+        """Learn ``path``'s real length in the background, once.
+
+        ``ffprobe -count_packets`` walks the real packets, which is the only way
+        to get an honest length out of a VBR MP3 whose header lies. It runs off
+        the broadcast thread while the item is already playing, so its cost (one
+        pass over the file) never delays the air.
+        """
+        if not path or self.known_duration(path) is not None:
+            return
+        if trust_meta and meta_duration:
+            try:
+                seconds = float(meta_duration)
+            except (TypeError, ValueError):
+                seconds = 0.0
+            if seconds > 0:
+                self._remember_duration(path, seconds)
+                return
+        with self._dur_lock:
+            if path in self._dur_pending:
+                return
+            self._dur_pending.add(path)
+
+        def work() -> None:
+            try:
+                seconds = _probe_seconds(path)
+                if seconds:
+                    self._remember_duration(path, seconds)
+            except Exception:  # noqa: BLE001 - a measurement must never escape
+                log.debug("duration probe for %s failed", path, exc_info=True)
+            finally:
+                with self._dur_lock:
+                    self._dur_pending.discard(path)
+
+        threading.Thread(target=work, name="vdj-duration", daemon=True).start()
 
     def _silence_frames(self) -> bytes:
         """One second of MP3 silence as whole frames, cached per format.
@@ -788,14 +987,47 @@ class Broadcaster:
         start = self._silence_start
         return bool(limit and start is not None and played - start >= limit)
 
-    def _play_file(self, path: str, kind: str, meta: dict[str, Any]) -> bool:
-        """Stream one file to all listeners, paced in real time."""
+    def _crossfade_due(self, path: str, played: float, reserve: float,
+                       kind: str, gain_db: Any) -> bool:
+        """Stop this item early, leaving ``reserve`` seconds for the next one.
+
+        Returns True when the item was cut for a crossfade (and records the tail
+        for the next item to fade into). Requires a *measured* length: a wrong
+        one would truncate the song, so an unmeasured file simply plays to the
+        end and the next item starts with a plain cut.
+        """
+        total = self.known_duration(path)
+        if total is None or total < reserve * 2:
+            return False  # not measured yet, or too short to give a tail away
+        if played < total - reserve:
+            return False
+        self._handoff = {
+            "path": path,
+            "offset": max(0.0, total - reserve),
+            "fade": reserve,
+            "prev_gain_db": gain_db,
+            "prev_kind": kind,
+        }
+        log.info("crossfading out of %s %.1fs before its end (%.2fs overlap)",
+                 Path(path).name, reserve, reserve)
+        return True
+
+    def _play_file(self, path: str, kind: str, meta: dict[str, Any],
+                   prelude: dict[str, Any] | None = None,
+                   reserve: float = 0.0) -> bool:
+        """Stream one file to all listeners, paced in real time.
+
+        ``prelude`` opens this item with a crossfade from the previous item's
+        unplayed tail (see ``_encode_args``); ``reserve`` is how many seconds of
+        THIS item's tail must be left for the next one to fade into.
+        """
         if not Path(path).exists():
             log.warning("missing media file: %s", path)
             self._note_unplayable(kind, meta, path)
             return False
 
         self._skip.clear()
+        self._handoff = None
         self._silence_start = None
         # Music plays at its measured static gain; the DJ voice keeps the
         # dynamic chain (every clip comes from the same Piper model, so its
@@ -803,7 +1035,12 @@ class Broadcaster:
         gain_db = None
         if kind == "track":
             gain_db = (meta.get("track") or {}).get("gain_db")
-        args = self._encode_args(path, gain_db=gain_db)
+        # Learn this item's real length while it plays, so the tail it has to
+        # leave for a crossfade is measured rather than guessed. DJ clips carry a
+        # length the TTS service reported for audio we rendered ourselves, which
+        # is trustworthy on its own.
+        self.probe_duration(path, meta.get("duration"), trust_meta=(kind == "dj"))
+        args = self._encode_args(path, gain_db=gain_db, prelude=prelude)
         err_sink = _stderr_sink()
         try:
             proc = subprocess.Popen(
@@ -885,6 +1122,10 @@ class Broadcaster:
                 sent += len(data)
                 with self._lock:
                     self._played_seconds = sent / bps
+                    played_seconds = self._played_seconds
+                if reserve > 0 and self._crossfade_due(path, played_seconds, reserve,
+                                                       kind, gain_db):
+                    break
                 if self._silence_due(sent / bps):
                     # Dead air: an album's hidden gap, a silent tail, or a file
                     # that decodes to nothing. Skipping is deliberate, so it goes
@@ -919,9 +1160,22 @@ class Broadcaster:
             self._proc = None
         # A skipped or stopped item only got part way through, so its byte count
         # is not the file's length — only a natural end measures the whole file.
+        # A crossfade hand-off is the same: it stopped early on purpose, so its
+        # length must not be recorded as shorter than it is (that would shorten
+        # the song a little on every play).
         if self._skip.is_set() or self._stop.is_set():
             reason = "cut"
+        if self._handoff is not None:
+            reason = "crossfade"
         self._note_true_duration(kind, meta, sent / bps, proc.returncode, reason)
+        if prelude and sent == 0:
+            # The overlap could not be built (the tail moved, a corrupt file, a
+            # killed encoder): play the item plainly instead of serving silence
+            # in its place. `sent == 0` means nothing of it reached the air.
+            log.warning("crossfade into %s produced no audio (%s); playing it "
+                        "without the overlap", Path(path).name,
+                        (text or "no ffmpeg output")[:200])
+            return self._play_file(path, kind, meta, reserve=reserve)
         # A deliberate skip is not a playback failure. Counting it as one means
         # five quick skips (each landing before the first chunk) look like an
         # unmounted library: the loop backs off and the UI shows "could not be
@@ -992,6 +1246,30 @@ class Broadcaster:
             pass
         self._proc = None
 
+    def _upcoming_kind(self) -> str:
+        """What will follow the item being started: ``"dj"``, ``"track"`` or "".
+
+        Needed because the fade settings are per boundary: a song that runs into
+        the DJ uses ``dj.crossfade_s``, a song that runs into another song uses
+        ``stream.crossfade_s``. The queue knows (``dj_requested`` is stamped at
+        enqueue time), so the outgoing item can reserve exactly the right tail
+        instead of guessing.
+        """
+        try:
+            upcoming = SCHEDULER.peek(1)
+        except Exception:  # noqa: BLE001 - never stall the air over a peek
+            log.debug("could not peek the queue", exc_info=True)
+            return "track"
+        if not upcoming:
+            return ""
+        first = upcoming[0]
+        # `dj_requested` is the plan stamped at enqueue time. Waiting for
+        # `dj_ready` instead looked safer, but breaks are prepared just before
+        # they play, so at this instant the flag is often still false -- and the
+        # boundary then used the song setting while a DJ break was actually
+        # coming (measured: a 2.0 s overlap where the DJ knob said 1.5 s).
+        return "dj" if first.get("dj_requested") else "track"
+
     def _run(self) -> None:
         log.info("broadcaster started")
         while not self._stop.is_set():
@@ -1005,7 +1283,9 @@ class Broadcaster:
                 nxt = SCHEDULER.pop_next()
                 if nxt is None:
                     # Nothing playable: an outage may have drained the pool, so
-                    # retry the heal before standing idle.
+                    # retry the heal before standing idle. A tail left over from
+                    # the last track has nothing to fade into now.
+                    self._handoff = None
                     self._heal_missing_flags_if_flagged()
                     self._idle_tone()
                     continue
@@ -1017,39 +1297,51 @@ class Broadcaster:
                 if self._skip_pending.is_set():
                     self._skip_pending.clear()
                     self._skip.clear()
+                    self._handoff = None
                     log.info("skip consumed before the next item")
                     continue
 
+                items: list[tuple[str, str, dict[str, Any]]] = []
                 if dj_break and dj_break.get("audio_path"):
-                    self._play_file(
-                        dj_break["audio_path"], "dj",
-                        {"track": track, "dj_text": dj_break.get("text"),
-                         "duration": dj_break.get("duration"),
-                         "program": program},
-                    )
+                    items.append(("dj", dj_break["audio_path"], {
+                        "track": track, "dj_text": dj_break.get("text"),
+                        "duration": dj_break.get("duration"),
+                        "program": program,
+                    }))
+                items.append(("track", track["path"], {
+                    "track": track, "duration": track.get("duration"),
+                    "program": program,
+                }))
+                # The last item of this group runs into whatever the queue says
+                # comes next (its DJ break, or straight into the following song).
+                after_group = self._upcoming_kind()
+                song_fade, dj_fade = self._fade_settings()
 
-                if self._stop.is_set():
-                    break
-
-                played = self._play_file(
-                    track["path"], "track",
-                    {"track": track, "duration": track.get("duration"),
-                     "program": program},
-                )
-                if played:
-                    self._register_success()
-                    try:
-                        db.record_play(track.get("id"))
-                    except Exception:
-                        log.debug("could not record play", exc_info=True)
-                else:
-                    # Back off once files keep failing: a missing library used to
-                    # let this loop consume thousands of queue items per second
-                    # (refill → new DJ talks → LLM storm) while playing nothing.
-                    backoff = self._register_failure(track["path"])
-                    if backoff:
-                        if self._stop.wait(backoff):
-                            break
+                for index, (kind, path, meta) in enumerate(items):
+                    if self._stop.is_set():
+                        break
+                    next_kind = (items[index + 1][0] if index + 1 < len(items)
+                                else after_group)
+                    reserve = self._fade_for(kind, next_kind, song_fade, dj_fade)
+                    prelude = self._handoff
+                    played = self._play_file(path, kind, meta,
+                                             prelude=prelude, reserve=reserve)
+                    if kind != "track":
+                        continue  # a DJ break is not a library track: no bookkeeping
+                    if played:
+                        self._register_success()
+                        try:
+                            db.record_play(track.get("id"))
+                        except Exception:
+                            log.debug("could not record play", exc_info=True)
+                    else:
+                        # Back off once files keep failing: a missing library used
+                        # to let this loop consume thousands of queue items per
+                        # second (refill → new DJ talks → LLM storm) playing nothing.
+                        backoff = self._register_failure(track["path"])
+                        if backoff:
+                            if self._stop.wait(backoff):
+                                break
             except Exception:
                 log.exception("broadcast loop error; continuing")
                 time.sleep(1)

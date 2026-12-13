@@ -686,8 +686,12 @@ def api_pause():
 @app.post("/api/transport/resume")
 def api_resume():
     BROADCASTER.resume()
+    # `resumed=True`: the owner's explicit Play outranks the pause-on-empty rule
+    # until somebody has actually listened and left again -- otherwise the
+    # watcher paused the station again a grace period later and the Resume
+    # button looked broken (music for 30 s, then silence).
     if listeners.WATCHER is not None:
-        listeners.WATCHER.note_manual_transport()
+        listeners.WATCHER.note_manual_transport(resumed=True)
     return {"ok": True, "paused": False}
 
 

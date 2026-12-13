@@ -137,6 +137,13 @@ class ListenerWatcher:
         # True only while WE are the ones holding playback paused, so a manual
         # pause is never undone and a manual resume can always win.
         self._auto_paused = False
+        # False = do not pause for an empty house right now. Set by a manual
+        # Resume: the owner pressing Play is an explicit instruction, and undoing
+        # it `grace` seconds later made Resume look broken (the station went
+        # silent again with nobody listening -- exactly what the empty-house rule
+        # is for, and exactly what the user did not ask for). It re-arms as soon
+        # as somebody has actually listened, so the saving returns on its own.
+        self._armed = True
 
     # --- settings ---------------------------------------------------------
 
@@ -191,10 +198,19 @@ class ListenerWatcher:
         live = getattr(self._broadcaster, "paused", None)
         if self._auto_paused and (live() if callable(live) else live) is False:
             self._auto_paused = False
+        if presence["total"] > 0:
+            # Somebody is here: from now on an empty house may pause again.
+            self._armed = True
         if not enabled:
             self._empty_since = None
+            self._armed = True
             return "resume" if self._auto_paused else "hold"
         if presence["total"] > 0:
+            self._empty_since = None
+            return "resume" if self._auto_paused else "hold"
+        if not self._armed:
+            # The owner pressed Play over an empty house: keep playing instead of
+            # pausing them out again a grace period later (see _armed).
             self._empty_since = None
             return "resume" if self._auto_paused else "hold"
         if not presence["icecast_known"] and config.get("icecast.enabled", False):
@@ -256,7 +272,7 @@ class ListenerWatcher:
         """Check immediately (called when an HTTP listener connects/leaves)."""
         self._wake.set()
 
-    def note_manual_transport(self) -> None:
+    def note_manual_transport(self, resumed: bool = False) -> None:
         """The user pressed Play or Pause in the UI.
 
         Either way our own pause is no longer the reason the station is stopped,
@@ -268,9 +284,16 @@ class ListenerWatcher:
         The grace timer restarts with it: if the user turns the music on over an
         empty house, ``grace`` is measured from their press, not from the moment
         the last listener left (which would pause it again on the next tick).
+
+        A Play also disarms the empty-house rule until somebody has actually
+        listened: pressing Resume and hearing silence `grace` seconds later is
+        indistinguishable from a broken Resume button, and the owner's explicit
+        instruction outranks the CPU saving.
         """
         self._auto_paused = False
         self._empty_since = None
+        if resumed:
+            self._armed = False
 
     # --- introspection ----------------------------------------------------
 
@@ -286,6 +309,10 @@ class ListenerWatcher:
                 **presence,
                 "enabled": enabled,
                 "auto_paused": self._auto_paused,
+                # False = the empty-house rule is on hold because the owner
+                # resumed playback themselves; the UI says so instead of leaving
+                # a Resume that looks like it did nothing.
+                "armed": self._armed,
                 "grace_s": grace,
                 "grace_left": grace_left,
                 "poll_s": poll,

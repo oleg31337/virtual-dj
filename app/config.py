@@ -97,6 +97,12 @@ DEFAULTS: dict[str, Any] = {
         # a buffer and a task, so an open port needs a ceiling (0 = unlimited,
         # for a trusted LAN). The app's own Icecast relay is always allowed.
         "max_listeners": env_int("VDJ_STREAM_MAX_LISTENERS", 100),
+        # Seconds of overlap between the end of one song and the start of the
+        # next: the outgoing tail and the incoming head are mixed with an equal
+        # -power curve instead of butting up against each other. 0 = a hard cut
+        # (the old behaviour). A fade is only used when both files' lengths are
+        # known, so a truncated or unusual file simply plays normally.
+        "crossfade_s": 2.0,
     },
     "dj": {
         "enabled": True,
@@ -137,6 +143,11 @@ DEFAULTS: dict[str, Any] = {
         "sent_max": 3,
         # Gain applied to the DJ voice segment, in dB.
         "gain_db": 0.0,
+        # Seconds of overlap at a DJ boundary: the tail of the song runs into the
+        # first words, and the DJ's last words run into the next song's intro --
+        # the way a real host talks over the music instead of waiting for a gap.
+        # 0 = the DJ waits for the music to stop completely.
+        "crossfade_s": 0.5,
         "prefetch_depth": 3,
     },
     # The standalone speech service (container "tts"). Everything about voices,

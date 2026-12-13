@@ -344,6 +344,44 @@ but its status page does not answer, presence is *unknown*, the music keeps
 playing, and the Playback card says so. A monitoring outage must never take the
 station off air.
 
+**Resume beats the empty house.** Pressing **Resume** in the web page keeps the
+station playing even though nobody is listening: the owner's explicit Play
+outranks the CPU saving, and the rule re-arms by itself as soon as somebody has
+actually listened and left again. Without that, a Resume over an empty house was
+undone `listener_grace_s` later — music for 30 seconds and then silence, which
+looks exactly like a broken button (the *Listen* button "fixed" it only because
+connecting a player makes you a listener). The presence line says when the rule
+is on hold this way.
+
+## Crossfades
+
+Two overlaps, two places, because they are different musical decisions:
+
+| Setting | Card | Default | Meaning |
+|---|---|---|---|
+| `stream.crossfade_s` | Streaming → *Crossfade between songs* | `2.0` | Seconds of overlap between one song and the next (equal-power, so there is no dip in level) |
+| `dj.crossfade_s` | DJ settings → *Crossfade with the music* | `0.5` | Seconds of overlap at a DJ boundary: the song runs into the first words, and the last words into the next song |
+
+Both are `0…12` seconds; `0` is a hard cut, which is what the station did before
+these existed. A boundary that involves a DJ break uses `dj.crossfade_s`
+whichever side it is on.
+
+How it works: the outgoing item is stopped `fade` seconds before its end, and the
+incoming item's encoder takes two inputs — that unplayed tail and the new file —
+mixes them with `acrossfade`, then carries on with the rest of the new file in
+the same process. So there is no second encoder, no gap, and the listeners'
+buffers never notice.
+
+**The length has to be measured, not read.** The fade is placed from the file's
+real length (`ffprobe -count_packets`, one background pass while the item plays),
+never from the catalogue's header estimate: a VBR MP3 without a Xing header
+reports a length that can be off by a minute, and cutting a song there would
+truncate real music. An item whose length is not known yet simply plays to its
+end and the next one starts with a plain cut — the overlap is an improvement, not
+a precondition. If the mix cannot be built at all (a moved file, a corrupt
+tail), the item is played plainly and the log says so; silence is never served in
+its place.
+
 ## Listening
 
 External players (Winamp / VLC / Sonos) consume the **Icecast mount**, which the

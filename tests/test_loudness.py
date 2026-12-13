@@ -228,9 +228,10 @@ def test_play_file_uses_the_track_gain_only_for_music(music_dir, has_ffmpeg,
     seen: dict[str, object] = {}
     original = b._encode_args
 
-    def spy(path, gain_db=None):
+    def spy(path, gain_db=None, prelude=None):
         seen["gain_db"] = gain_db
-        return original(path, gain_db=gain_db)
+        seen["prelude"] = prelude
+        return original(path, gain_db=gain_db, prelude=prelude)
 
     monkeypatch.setattr(b, "_encode_args", spy)
     b.add_listener()

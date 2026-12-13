@@ -187,6 +187,11 @@
     <p class="dim">Who counts as a listener, when the station stops, and when a
       silent stretch on the air is skipped.</p>
     <div class="row">
+      <label class="field inline"><span>Crossfade between songs</span>
+        <input type="number" id="crossfade-songs" min="0" max="12" step="0.5" value="2" />
+        <span class="dim">seconds of overlap — 0 butts the songs together</span></label>
+    </div>
+    <div class="row">
       <label class="field inline"><input type="checkbox" id="pause-without-listeners" checked />
         <span>Stop when nobody is listening</span>
         <span class="dim">web players and Winamp/VLC/Sonos alike</span></label>
@@ -341,6 +346,12 @@
     <div id="tts-params"></div>
     <label class="field">
       <span><button id="test-voice" type="button" class="ghost">▶ Test this voice</button></span>
+    </label>
+    <label class="field">
+      <span>Crossfade with the music: <b id="dj-xfade-val">0.5</b> s</span>
+      <input type="range" id="dj-crossfade" min="0" max="12" step="0.5" value="0.5" />
+      <span class="dim">the song runs into the DJ's first words, and the DJ's last
+        words into the next song — 0 makes the DJ wait for the music to stop</span>
     </label>
     <label class="field">
       <span>Persona / style</span>

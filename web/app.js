@@ -198,6 +198,11 @@ function renderState(s) {
     } else if (pres.auto_paused) {
       pnote.textContent = 'Paused after the last listener left; the next connection '
         + 'starts the music again.';
+    } else if (pres.armed === false) {
+      // The owner pressed Resume themselves: say so, because otherwise the
+      // station playing to an empty house looks like the setting not working.
+      pnote.textContent = 'Playing because you resumed it — it will keep going '
+        + 'until somebody has listened and left.';
     } else if (pres.grace_left !== null && pres.grace_left !== undefined) {
       pnote.textContent = `Nobody listening — stopping in ${Math.ceil(pres.grace_left)}s.`;
     } else {
@@ -546,6 +551,17 @@ async function loadConfig() {
   $('dj-sent-max').value = smax;
   $('sent-val').textContent = `${smin}–${smax}`;
   $('dj-style').value = cfg.dj?.style ?? '';
+  // Crossfade: song-to-song lives in the Streaming card, the DJ boundary in the
+  // DJ card. Both are server-side stream settings, so the values come straight
+  // from the config (no client state to drift out of sync).
+  const djFade = Number(cfg.dj?.crossfade_s ?? 0.5);
+  const djFadeInput = $('dj-crossfade');
+  if (djFadeInput) djFadeInput.value = djFade;
+  const djFadeLabel = $('dj-xfade-val');
+  if (djFadeLabel) djFadeLabel.textContent = (djFade === 0 ? 'off' : djFade.toFixed(1));
+  const songFade = Number(cfg.stream?.crossfade_s ?? 2);
+  const songFadeInput = $('crossfade-songs');
+  if (songFadeInput) songFadeInput.value = songFade;
   $('dj-enabled').checked = cfg.dj?.enabled ?? true;
   $('enrich-enabled').checked = cfg.enrich?.enabled ?? true;
   $('shuffle').checked = cfg.playback?.shuffle ?? true;
@@ -1269,6 +1285,11 @@ function wire() {
           port, public_port: port, public_host: host,
           public_scheme: $('icecast-scheme') ? $('icecast-scheme').value : '', 
         },
+        stream: {
+          // Crossfade between two songs: how much of the outgoing tail overlaps
+          // the incoming head. 0 = hard cut.
+          crossfade_s: Math.min(12, Math.max(0, numOr('crossfade-songs', 2))),
+        },
         playback: {
           // Presence: stop the station while nobody is listening, and start it
           // again when somebody connects.
@@ -1629,6 +1650,8 @@ function wire() {
         sent_min: smin,
         sent_max: smax,
         style: $('dj-style').value.trim(),
+        // How the DJ's breaks meet the music (0 = the DJ waits for silence).
+        crossfade_s: Math.min(12, Math.max(0, numOr('dj-crossfade', 0.5))),
         ...(hasVoice ? {
           voice: voiceSel.value,
           language: $('dj-language').value,
@@ -1658,6 +1681,13 @@ function wire() {
   $('dj-talk-max').oninput = refreshTalkLabel;
   $('dj-sent-min').oninput = refreshSentLabel;
   $('dj-sent-max').oninput = refreshSentLabel;
+  // Label follows the slider the way the talk/sentence labels do, so the number
+  // being saved is visible before the button is pressed.
+  const refreshDjXfade = () => {
+    const v = Number($('dj-crossfade').value);
+    $('dj-xfade-val').textContent = v === 0 ? 'off' : v.toFixed(1);
+  };
+  $('dj-crossfade').oninput = refreshDjXfade;
   // (Synthesis controls carry their own listeners: see renderTtsParams.)
   $('save-preset').onclick = async () => {
     const name = $('preset-name').value.trim();

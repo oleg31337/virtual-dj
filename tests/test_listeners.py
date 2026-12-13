@@ -170,20 +170,75 @@ def test_a_pause_taken_while_auto_paused_stays_the_users():
 
 
 def test_a_manual_play_does_not_disable_the_rule():
-    """After the user presses Play, the next empty house must still pause.
+    """After a Play that arrives with no ``resumed`` flag, an empty house pauses.
 
     The reverse of the test above, and the same root cause: the stale flag made
     the watcher answer "hold" forever, so pause-without-listeners was silently
     off until the process restarted.
+
+    (The UI's own Play button passes ``resumed=True``, which keeps the station
+    going until somebody has actually listened — see the next test. This is the
+    flagless path, still used by a Pause and by any caller that only wants the
+    bookkeeping cleared.)
     """
     b = FakeBroadcaster()
     w = listeners.ListenerWatcher(b)
     tick(w, presence(), 0.0)
     assert tick(w, presence(), 31.0) == "pause"
-    w.note_manual_transport()                          # the UI's Play button
+    w.note_manual_transport()                          # clears the flag only
     assert tick(w, presence(), 40.0) == "hold"         # a new grace starts
     assert tick(w, presence(), 71.0) == "pause"        # and it expires
     assert b.calls == ["pause", "pause"]
+
+
+def test_a_resume_from_the_ui_keeps_playing_over_an_empty_house():
+    """Press Play with nobody listening: it must stay on, not die a grace later.
+
+    Regression: the owner resumed playback from the web page (the station had
+    auto-paused), the grace ran out and the watcher paused it again — the music
+    came back for ``grace`` seconds and then went silent, which looks exactly
+    like a broken Resume button. Stop/start only "fixed" it because connecting a
+    player made them a listener again.
+    """
+    b = FakeBroadcaster()
+    w = listeners.ListenerWatcher(b)
+    tick(w, presence(), 0.0)
+    assert tick(w, presence(), 31.0) == "pause"        # auto-paused
+    w.note_manual_transport(resumed=True)              # the UI's Resume button
+    assert tick(w, presence(), 32.0) == "hold"
+    assert tick(w, presence(), 400.0) == "hold"        # no re-pause, however long
+    assert tick(w, presence(), 4000.0) == "hold"
+    assert b.calls == ["pause"]
+    assert w.status()["armed"] is False
+
+
+def test_the_rule_re_arms_once_somebody_has_listened():
+    """The CPU saving comes back by itself after a real listener came and went."""
+    b = FakeBroadcaster()
+    w = listeners.ListenerWatcher(b)
+    w.note_manual_transport(resumed=True)
+    assert tick(w, presence(), 0.0) == "hold"          # empty house, disarmed
+    b.web = 2
+    assert tick(w, presence(web=2), 1.0) == "hold"     # somebody is listening now
+    assert w.status()["armed"] is True
+    b.web = 0
+    assert tick(w, presence(web=0), 2.0) == "hold"     # grace starts
+    assert tick(w, presence(web=0), 33.0) == "pause"   # and pauses again
+
+
+def test_a_pause_from_the_ui_does_not_re_arm_the_rule():
+    """A Pause leaves the arm state alone, so the next Resume still wins.
+
+    The disarm exists to honour an explicit Play; pressing Pause and then Play
+    again over an empty house has to behave the same as pressing Play once.
+    """
+    b = FakeBroadcaster()
+    w = listeners.ListenerWatcher(b)
+    w.note_manual_transport(resumed=True)              # Play: disarmed
+    w.note_manual_transport()                          # Pause: state untouched
+    assert w.status()["armed"] is False
+    w.note_manual_transport(resumed=True)              # Play again
+    assert tick(w, presence(), 500.0) == "hold"        # still no re-pause
 
 
 def test_a_leftover_auto_pause_flag_is_dropped_on_its_own():
