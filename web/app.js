@@ -201,8 +201,7 @@ function renderState(s) {
     } else if (pres.armed === false) {
       // The owner pressed Resume themselves: say so, because otherwise the
       // station playing to an empty house looks like the setting not working.
-      pnote.textContent = 'Playing because you resumed it — it will keep going '
-        + 'until somebody has listened and left.';
+      pnote.textContent = 'Playing because you resumed it (empty-house pause on hold).';
     } else if (pres.grace_left !== null && pres.grace_left !== undefined) {
       pnote.textContent = `Nobody listening — stopping in ${Math.ceil(pres.grace_left)}s.`;
     } else {
@@ -304,9 +303,8 @@ async function loadIcecastStatus() {
       listeners.textContent = '';
       // The card can turn it on itself now, so point at the checkbox instead of
       // sending the user to config files/.env.
-      note.textContent = 'Icecast delivery is off — tick "Stream through Icecast" '
-        + 'above and press Apply stream settings (external players only; the web '
-        + 'player uses the app\'s own stream).';
+      note.textContent = 'Icecast is off — tick "Stream through Icecast" and press '
+        + 'Apply stream settings.';
       if (document.activeElement !== url) url.value = '(icecast disabled)';
       return;
     }

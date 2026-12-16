@@ -80,10 +80,6 @@
 
   <section class="card">
     <h3>Volume normalization</h3>
-    <p class="dim">Every song is measured once (EBU R128 loudness + true peak) and
-      then played at its own fixed gain: loud tracks are pulled down, quiet ones
-      lifted, and the level inside a song is never touched. Unmeasured tracks
-      keep the old dynamic behaviour until the background pass reaches them.</p>
     <label class="field">
       <span><input type="checkbox" id="loudness-enabled" checked />
         Enable static volume normalization</span>
@@ -125,8 +121,7 @@
 
   <section class="card">
     <h3>LLM configuration <span class="dim">(talking DJ)</span></h3>
-    <p class="dim">Points the DJ at an Ollama instance for script generation.
-      Saved values here override the <code>.env</code> settings.</p>
+    <p class="dim">Saved values override the <code>.env</code> settings.</p>
     <label class="field inline">
       <input type="checkbox" id="llm-enabled" checked /> LLM enabled
     </label>
@@ -156,9 +151,6 @@
 
   <section class="card">
     <h3>Streaming <span class="dim">(Icecast)</span></h3>
-    <p class="dim">External players (Winamp / VLC / Sonos) connect to the Icecast
-      mount below — that's the fix for choppy/garbled playback. The web player
-      listens to the app's own stream.</p>
     <div class="row">
       <span class="pill" id="icecast-status">—</span>
       <span class="pill" id="icecast-listeners"></span>
@@ -183,9 +175,6 @@
         <option value="https">https</option>
       </select>
     </div>
-    <h4 class="sub">Listeners &amp; dead air</h4>
-    <p class="dim">Who counts as a listener, when the station stops, and when a
-      silent stretch on the air is skipped.</p>
     <div class="row">
       <label class="field inline"><span>Crossfade between songs</span>
         <input type="number" id="crossfade-songs" min="0" max="12" step="0.5" value="2" />
@@ -218,9 +207,8 @@
 
   <section class="card">
     <h3>Programs <span class="dim" id="program-strategy"></span></h3>
-    <p class="dim">The DJ groups the queue into themed runs and announces each
-      switch — like a real host. Click a theme to switch it off (everything is
-      on by default); switched-off themes never reach the queue.</p>
+    <p class="dim">Click a theme to switch it off; switched-off themes never
+      reach the queue.</p>
     <div id="programs" class="programs"></div>
     <div class="meta dim" id="programs-summary">—</div>
     <div class="row">
@@ -231,8 +219,7 @@
     <label class="field">
       <span>Up to <b id="program-size-val">6</b> tracks per program</span>
       <input type="range" id="program-size" min="2" max="20" value="6" />
-      <span class="dim">the ceiling — programs scale with how many tracks their
-        theme has, so a small genre runs short instead of being skipped</span>
+      <span class="dim">the ceiling</span>
     </label>
     <div class="row">
       <label class="field inline"><span>Themes to play</span>
@@ -269,8 +256,7 @@
 
   <section class="card">
     <h3>Genres/decades</h3>
-    <p class="dim">Click to select: with nothing selected everything plays; once
-      you pick genres and/or decades only those are queued, in every mode.</p>
+    <p class="dim">Nothing selected plays everything.</p>
     <div class="chips" id="genres"></div>
     <div class="meta dim" id="decades-label">Decades</div>
     <div class="chips" id="decades"></div>
@@ -337,8 +323,7 @@
     <label class="field">
       <span>Language</span>
       <select id="dj-language"></select>
-      <div class="dim">The DJ writes and speaks in this language. A voice offers
-        the languages it can actually speak.</div>
+      <div class="dim">Only the languages this voice can speak.</div>
     </label>
     <!-- Synthesis controls are rendered from the engine's own declaration
          (/api/dj/tts → params): label, range, step, unit and help text all come
@@ -350,8 +335,8 @@
     <label class="field">
       <span>Crossfade with the music: <b id="dj-xfade-val">0.5</b> s</span>
       <input type="range" id="dj-crossfade" min="0" max="12" step="0.5" value="0.5" />
-      <span class="dim">the song runs into the DJ's first words, and the DJ's last
-        words into the next song — 0 makes the DJ wait for the music to stop</span>
+      <span class="dim">the music runs into the DJ and back out — 0 = the DJ
+        waits for the music to stop</span>
     </label>
     <label class="field">
       <span>Persona / style</span>
