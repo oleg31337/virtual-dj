@@ -216,3 +216,34 @@ def test_the_rendered_overlap_really_contains_both_files(tones, monkeypatch):
     after = window(fade + 1.0)
     assert _amplitude(after, NEXT_HZ) > 0.02
     assert _amplitude(after, PREV_HZ) < 0.01, "the old song is still bleeding in"
+
+
+def test_the_measured_length_is_honest_for_every_format(tmp_path, has_ffmpeg):
+    """The crossfade cuts a track at (measured length - fade), so a wrong length
+    either truncates the song or cancels the fade. Counting packets and
+    multiplying by one MP3 frame size is only right for 44.1 kHz layer III:
+    measured against ffmpeg's own decode, FLAC and WAV came out 4x SHORT (a 20 s
+    track handed its tail over at 3 s) and OGG/AAC/Opus 13-20% long (so those
+    boundaries never faded at all). The length has to come from a decode."""
+    wav = tmp_path / "src.wav"
+    _tone(wav, 440.0, 4.0)
+    cases = {
+        "mp3": ["-c:a", "libmp3lame", "-b:a", "128k", "-write_xing", "0"],
+        "flac": ["-c:a", "flac"],
+        "ogg": ["-c:a", "libvorbis"],
+        "m4a": ["-c:a", "aac"],
+        "wav": ["-c:a", "pcm_s16le"],
+    }
+    for ext, args in cases.items():
+        out = tmp_path / f"t.{ext}"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(wav), *args, str(out)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        measured = stream._probe_seconds(str(out))
+        assert measured is not None, ext
+        assert abs(measured - 4.0) < 0.35, (ext, measured)
+
+
+def test_a_file_that_cannot_be_decoded_has_no_length(tmp_path):
+    junk = tmp_path / "junk.mp3"
+    junk.write_bytes(b"not audio at all")
+    assert stream._probe_seconds(str(junk)) is None

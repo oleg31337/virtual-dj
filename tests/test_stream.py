@@ -321,14 +321,52 @@ def test_the_silence_rule_counts_seconds_actually_on_the_air():
     config.save_config({"playback": {"silence_skip_s": 10, "silence_db": -50}})
     b = Broadcaster()
     assert b._silence_due(0.0) is False        # nothing reported as silent yet
-    b._silence_start = 30.0
+    b._silence_begin(30.0)
     assert b._silence_due(35.0) is False       # 5 s of it
     assert b._silence_due(40.0) is True        # 10 s on the air
-    b._silence_start = None                    # the music came back
+    b._silence_reset()                         # the music came back
     assert b._silence_due(400.0) is False
     config.save_config({"playback": {"silence_skip_s": 0}})
-    b._silence_start = 0.0
+    b._silence_begin(0.0)
     assert b._silence_due(999.0) is False      # switched off
+
+
+def test_a_silence_the_decoder_already_left_still_counts_on_the_air():
+    """The encoder runs ahead of the air, so a gap is closed in decode time
+    before the listener has heard the threshold. A 12 s gap with the default
+    10 s limit used to play straight through: the skip needs the span kept after
+    it closes, not just the currently-open one."""
+    config.save_config({"playback": {"silence_skip_s": 10, "silence_db": -50}})
+    b = Broadcaster()
+    b._silence_begin(6.05)
+    b._silence_finish(18.13)                   # the decoder is out of the gap
+    assert b._silence_due(15.9) is False       # 9.85 s carried so far
+    assert b._silence_due(16.2) is True        # 10.15 s on the air
+    assert b._silence_span_due(16.2) == 6.05   # and it says WHICH gap
+
+
+def test_a_closed_short_silence_is_not_dead_air_later():
+    config.save_config({"playback": {"silence_skip_s": 10, "silence_db": -50}})
+    b = Broadcaster()
+    b._silence_begin(6.0)
+    b._silence_finish(10.0)                    # a 4 s breath between parts
+    assert b._silence_due(30.0) is False
+    assert b._silence_due(400.0) is False      # and it is dropped once behind
+    assert b._silence_spans == []
+
+
+def test_a_monitor_from_a_finished_item_cannot_skip_the_next_song():
+    """The monitor thread is joined with a timeout, so it can outlive its item.
+    Its file times must not land in the next track's spans: an old 3.5 s start
+    would look like 10 s of dead air in a song that is playing fine."""
+    config.save_config({"playback": {"silence_skip_s": 10, "silence_db": -50}})
+    b = Broadcaster()
+    stale = b._silence_gen
+    b._silence_reset()                     # the next track starts
+    b._silence_begin(3.5, stale)           # the old monitor is still winding down
+    b._silence_finish(30.0, stale)
+    assert b._silence_spans == []
+    assert b._silence_due(20.0) is False
 
 
 def test_the_encoder_reports_silence_only_when_the_feature_is_on():
@@ -382,6 +420,19 @@ def test_a_short_gap_is_not_dead_air(tmp_path, has_ffmpeg):
     b = Broadcaster()
     assert b._play_file(path, "track", {"track": {"id": 2, "gain_db": 0.0}}) is True
     assert b._skip.is_set() is False           # played through
+
+
+def test_a_gap_the_decoder_leaves_early_is_still_skipped(tmp_path, has_ffmpeg):
+    """The encoder runs up to MAX_AHEAD_SECONDS ahead of the air, so it leaves a
+    gap before the listener has heard the whole threshold. A 3.5 s gap with a
+    2 s limit played straight through until the skip looked at CLOSED spans too
+    (the default 10 s limit with a 12 s gap was the same bug at full scale)."""
+    config.save_config({"playback": {"silence_skip_s": 2, "silence_db": -50}})
+    path = _gap_file(tmp_path / "leads.mp3", tone_s=1, gap_s=3.5, tail_s=1)
+    b = Broadcaster()
+    assert b._play_file(path, "track", {"track": {"id": 5, "gain_db": 0.0}}) is True
+    assert b._skip.is_set() is True            # cut as dead air, not played out
+    assert b.state()["error"] is None
 
 
 def test_a_silent_file_does_not_hold_the_station(tmp_path, has_ffmpeg):

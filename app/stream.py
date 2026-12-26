@@ -12,8 +12,8 @@ Winamp, VLC, Sonos and every other Icecast-compatible client expect.
 
 from __future__ import annotations
 
-import json
 import logging
+import math
 import os
 import queue
 import re
@@ -96,33 +96,31 @@ def _as_number(value: Any, fallback: float) -> float:
         return fallback
 
 
-# One MP3 frame is 1152 samples in every layer-III mode this app produces, so a
-# honest packet count converts to seconds without trusting the file header.
-MP3_FRAME_SAMPLES = 1152
-
-
-def _probe_seconds(path: str, timeout: float = 20.0) -> float | None:
+def _probe_seconds(path: str, timeout: float = 60.0) -> float | None:
     """The real length of ``path`` in seconds, or None if it cannot be measured.
 
-    ``ffprobe -count_packets`` walks the actual MPEG frames instead of reading
-    the header, which is the only honest answer for a VBR file whose Xing header
-    is missing or wrong (mutagen's estimate can be minutes off; several files in
-    the station's own library are like that). Never raises: an unreadable or
-    unparseable file just has no known length, and the boundary plays as a cut.
+    Decodes the file to the null muxer and reads ffmpeg's own clock. That is the
+    only measurement that is right for every container the library accepts, and
+    it is measured rather than estimated: ffprobe's header duration is minutes
+    off for a VBR MP3 without a Xing header, and counting packets and
+    multiplying by ONE frame size is only true for MPEG-1 layer III. Measured
+    against ffmpeg's own decode of the same files: packet counting is exact for
+    44.1 kHz MP3, 4x SHORT for FLAC and WAV (the crossfade then cut those tracks
+    a quarter of the way in) and 13-20% long for OGG/AAC/Opus, and 2x long for
+    a 22 kHz MP3 (so those boundaries never crossfaded at all).
+
+    Never raises: an unreadable or unparseable file just has no known length,
+    and the boundary plays as a plain cut.
     """
     try:
         proc = subprocess.run(
-            ["ffprobe", "-v", "error", "-select_streams", "a:0",
-             "-count_packets", "-show_entries",
-             "stream=nb_read_packets,sample_rate", "-of", "json", path],
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-i", path, "-vn", "-f", "null", "-progress", "pipe:1", "-"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
         )
-        payload = json.loads(proc.stdout or b"{}")
-        stream = (payload.get("streams") or [{}])[0]
-        packets = int(stream.get("nb_read_packets") or 0)
-        rate = int(stream.get("sample_rate") or 0)
-        if packets > 0 and rate > 0:
-            return packets * MP3_FRAME_SAMPLES / rate
+        times = re.findall(rb"out_time_us=(\d+)", proc.stdout or b"")
+        if times:
+            return int(times[-1]) / 1e6
     except (OSError, ValueError, TypeError, IndexError,
             subprocess.SubprocessError) as exc:
         log.debug("could not measure %s: %s", path, exc)
@@ -366,10 +364,20 @@ class Broadcaster:
         # When the missing-flag heal last ran, so the empty-queue path cannot
         # run it on every five seconds of idle tone.
         self._healed_at = 0.0
-        # Where the current track's silence began, in file time (None = the
-        # track is audible). Written by the per-file silence monitor and read by
-        # the broadcast loop, which owns the skip decision (see _silence_due).
-        self._silence_start: float | None = None
+        # Silent stretches the current track has reported, in file seconds:
+        # [start, end] with end = math.inf while the stretch is still open.
+        # Written by the per-file silence monitor and read by the broadcast loop,
+        # which owns the skip decision (see _silence_due). Spans, not just the
+        # currently-open one: the decoder runs up to MAX_AHEAD_SECONDS ahead of
+        # the air, so by the time the air has carried the configured number of
+        # seconds of a silence the decoder has usually already left it.
+        self._silence_lock = threading.Lock()
+        self._silence_spans: list[list[float]] = []
+        # Bumped on every reset: a monitor thread that outlived its item (the
+        # join in _play_file is a timeout) must not write its file's timestamps
+        # into the next item's spans, where a small old start would look like
+        # dead air in a song that is playing fine.
+        self._silence_gen = 0
         # Trusted lengths for crossfades, keyed by (path, size, mtime) so a
         # rescan that replaces a file is measured again instead of cut at its
         # predecessor's length. Only ffprobe's packet count (and DJ clips, whose
@@ -607,9 +615,10 @@ class Broadcaster:
             ]
         filters = [self._gain_filter(gain_db)]
         if silence:
-            # Measure the SOURCE, ahead of the gain/loudnorm stage, so a track
-            # mastered quietly cannot look silent to us. silencedetect passes
-            # the audio through untouched.
+            # Measure the file as it is, ahead of the gain stage: the threshold
+            # is a property of the recording, so changing the loudness settings
+            # cannot move what counts as dead air. silencedetect passes the
+            # audio through untouched.
             filters.insert(0, silence)
         return [
             *head,
@@ -957,6 +966,7 @@ class Broadcaster:
         """
         leftover = ""
         position = 0
+        gen = self._silence_gen
         while not done.wait(SILENCE_POLL_S):
             try:
                 sink.seek(position)
@@ -971,21 +981,62 @@ class Broadcaster:
             for line in text.splitlines():
                 start = _SILENCE_START_RE.search(line)
                 if start:
-                    self._silence_start = float(start.group(1))
-                elif _SILENCE_END_RE.search(line):
-                    self._silence_start = None
+                    self._silence_begin(float(start.group(1)), gen)
+                elif (end := _SILENCE_END_RE.search(line)):
+                    self._silence_finish(float(end.group(1)), gen)
 
-    def _silence_due(self, played: float) -> bool:
-        """True once the air has carried ``silence_skip_s`` of this track's silence.
+    def _silence_begin(self, at: float, gen: int | None = None) -> None:
+        """The decoder entered a silent stretch at file time ``at``."""
+        with self._silence_lock:
+            if gen is not None and gen != self._silence_gen:
+                return  # a monitor from an earlier item, still winding down
+            self._silence_spans.append([at, math.inf])
 
-        "On the air", not "in the decoder": the encoder runs up to
-        ``MAX_AHEAD_SECONDS`` (plus a pipe buffer) ahead of the listener, so
-        measuring the silence in decode time would cut the gap short — the
-        listener would hear less than the configured seconds of it.
+    def _silence_finish(self, at: float, gen: int | None = None) -> None:
+        """The decoder left the open silent stretch at file time ``at``."""
+        with self._silence_lock:
+            if gen is not None and gen != self._silence_gen:
+                return
+            for span in reversed(self._silence_spans):
+                if span[1] == math.inf:
+                    span[1] = at
+                    return
+
+    def _silence_reset(self) -> None:
+        with self._silence_lock:
+            self._silence_spans.clear()
+            self._silence_gen += 1
+
+    def _silence_span_due(self, played: float) -> float | None:
+        """Start of the silence that has now been on the air long enough, or None.
+
+        Counts seconds the AIR has carried, not seconds the decoder has: the
+        encoder runs up to ``MAX_AHEAD_SECONDS`` ahead of the listener, so a
+        silence is already over in decode time when the air reaches the skip
+        threshold. That is why the spans are kept after they close — using only
+        the currently-open stretch meant a silence shorter than
+        ``limit + MAX_AHEAD_SECONDS`` was never skipped at all (measured: a 12 s
+        gap with the default 10 s limit played straight through, and a track
+        with a 12 s silent intro was not cut).
         """
         limit, _ = self._silence_settings()
-        start = self._silence_start
-        return bool(limit and start is not None and played - start >= limit)
+        if not limit:
+            return None
+        with self._silence_lock:
+            # A span that is closed and already behind the air can never grow.
+            self._silence_spans[:] = [
+                span for span in self._silence_spans if span[1] > played]
+            spans = [tuple(span) for span in self._silence_spans]
+        for start, end in spans:
+            if start >= played:
+                continue
+            if min(played, end) - start >= limit:
+                return start
+        return None
+
+    def _silence_due(self, played: float) -> bool:
+        """True once the air has carried ``silence_skip_s`` of this track's silence."""
+        return self._silence_span_due(played) is not None
 
     def _crossfade_due(self, path: str, played: float, reserve: float,
                        kind: str, gain_db: Any) -> bool:
@@ -1028,7 +1079,7 @@ class Broadcaster:
 
         self._skip.clear()
         self._handoff = None
-        self._silence_start = None
+        self._silence_reset()
         # Music plays at its measured static gain; the DJ voice keeps the
         # dynamic chain (every clip comes from the same Piper model, so its
         # level is already consistent and dj.gain_db remains the trim).
@@ -1126,14 +1177,15 @@ class Broadcaster:
                 if reserve > 0 and self._crossfade_due(path, played_seconds, reserve,
                                                        kind, gain_db):
                     break
-                if self._silence_due(sent / bps):
+                silence_from = self._silence_span_due(sent / bps)
+                if silence_from is not None:
                     # Dead air: an album's hidden gap, a silent tail, or a file
                     # that decodes to nothing. Skipping is deliberate, so it goes
                     # through the same path as the Skip button (the caller treats
                     # a skipped item as played, not as a failure).
                     limit, _ = self._silence_settings()
                     log.info("skipping %s: %.0fs of silence from %.1fs",
-                             Path(path).name, limit, self._silence_start or 0.0)
+                             Path(path).name, limit, silence_from)
                     self._skip.set()
                     break
         except Exception:
