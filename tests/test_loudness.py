@@ -7,6 +7,7 @@ REAL ffmpeg-generated files, and the API surface is driven through TestClient.
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -29,21 +30,31 @@ def test_gain_follows_the_target():
 
 
 def test_true_peak_cap_prevents_clipping():
-    # A quiet track that is already peaking hot cannot take the full boost:
-    # +4 dB would push a -2.0 dBFS peak over the -1.5 ceiling, so the boost is
-    # limited to +0.5 dB.
-    assert loudness.gain_for(-20.0, -2.0) == 0.5
     # With real headroom the target wins.
     assert loudness.gain_for(-20.0, -10.0) == 4.0
     # A loud, already-clipped source is only ever attenuated.
     assert loudness.gain_for(-7.0, 1.5) == -9.0
+    # A quiet track that is already peaking hot cannot take the full boost: +4
+    # would push a -2.0 dBFS peak over the -1.5 ceiling. The cap holds, but the
+    # track would land far short of the target, so it gets NO static gain and
+    # stays on the dynamic chain (measured: a static +0.5 put such material
+    # 3.5 dB under target where the dynamic chain reaches it).
+    assert loudness.gain_for(-20.0, -2.0) is None
+    # A cap that still lands within the tolerance keeps the static gain: needs
+    # +5.2, capped at +4.7, on-air -16.3.
+    assert loudness.gain_for(-21.2, -6.2) == 4.7
 
 
 def test_boost_and_cut_caps():
-    # Never shout: a very quiet track is capped at max_boost_db.
-    assert loudness.gain_for(-40.0, None) == 6.0
-    # Never fully bury a track: capped at min_gain_db.
-    assert loudness.gain_for(0.0, None) == -12.0
+    # The caps still bound the gain...
+    assert loudness.gain_for(-22.0, None) == 6.0      # max_boost, lands on target
+    assert loudness.gain_for(-3.4, None) == -12.0     # min_gain, -15.4 on air
+    # ...but a track a cap stops far short of the target gets no static gain:
+    # 11.8 dB under (measured) is not normalization, and the dynamic chain gets
+    # within a fraction of a dB of the target instead.
+    assert loudness.gain_for(-40.0, None) is None     # needs +24, capped +6
+    assert loudness.gain_for(0.0, None) is None       # needs -16, capped -12
+    assert loudness.gain_for(-1.0, None) is None      # needs -15, capped -12
 
 
 def test_unmeasurable_inputs_yield_no_gain():
@@ -151,7 +162,8 @@ def test_analyzer_measures_every_track(analyzed_library):
     assert len(rows) == 3
     for row in rows:
         assert row["loudness_analyzed_at"] is not None
-        assert row["loudness_algo"] == loudness.algo_for(120)
+        assert row["loudness_algo"] == loudness.algo_for(
+            loudness.settings()["window_seconds"])
         if row["lufs_i"] is not None:               # measured
             assert -12.0 <= row["gain_db"] <= 6.0
         else:                                       # unmeasurable
@@ -170,7 +182,73 @@ def test_changing_the_window_requeues_the_library(analyzed_library):
     # every track pending again instead of silently mixing two estimates.
     config.save_config({"loudness": {"window_seconds": 60}})
     assert loudness.ANALYZER.queue_size() == 3
+    config.save_config({"loudness": {"window_seconds": 0}})
+
+
+def test_the_default_analysis_is_the_whole_song(monkeypatch):
+    """Analyzing the first 120 s biased the gain on any track whose loud part is
+    past two minutes (measured: a 160 s track 5 dB over the target on air)."""
+    assert config.DEFAULTS["loudness"]["window_seconds"] == 0
+    monkeypatch.delenv("VDJ_LOUDNESS_WINDOW", raising=False)
+    config.save_config({"loudness": {"window_seconds": None}})
+    config.CONFIG_PATH.write_text('{"loudness": {"enabled": true}}', "utf-8")
+    config.load_config(force=True)
+    assert loudness.settings()["window_seconds"] == 0
+    config.CONFIG_PATH.unlink()
+    config.load_config(force=True)
+
+
+def test_a_stored_120_window_is_migrated_once():
+    """The old shipped default is moved to whole-file on load, once: an operator
+    who then deliberately sets 120 again keeps it."""
+    config.CONFIG_PATH.write_text(
+        '{"loudness": {"window_seconds": 120, "enabled": true}}', "utf-8")
+    config.load_config(force=True)
+    assert loudness.settings()["window_seconds"] == 0
+    stored = json.loads(config.CONFIG_PATH.read_text("utf-8"))
+    assert stored["loudness"]["window_seconds"] == 0     # persisted, with its flag
+    assert stored["loudness"]["window_migrated"] is True
+    # A deliberate later choice of the old value survives the next load.
     config.save_config({"loudness": {"window_seconds": 120}})
+    config.load_config(force=True)
+    assert loudness.settings()["window_seconds"] == 120
+    config.CONFIG_PATH.unlink()
+    config.load_config(force=True)
+
+
+def test_gains_are_regraded_when_the_target_changes(analyzed_library):
+    """A stored gain belongs to the settings it was computed under. Changing the
+    target used to leave every measured track on the OLD gain while new
+    measurements used the new one — a library at two levels."""
+    conn = db.connect()
+    before = {r["id"]: r["gain_db"] for r in conn.execute(
+        "SELECT id, gain_db FROM tracks WHERE lufs_i IS NOT NULL")}
+    assert before and any(g is not None for g in before.values())
+    config.save_config({"loudness": {"target_lufs": -14.0}})
+    assert loudness.recompute_gains() == 3
+    rows = conn.execute(
+        "SELECT id, lufs_i, true_peak_dbfs, gain_db FROM tracks "
+        "WHERE lufs_i IS NOT NULL").fetchall()
+    for row in rows:
+        assert row["gain_db"] == loudness.gain_for(row["lufs_i"],
+                                                   row["true_peak_dbfs"])
+        if before[row["id"]] is not None:
+            assert row["gain_db"] is None or row["gain_db"] > before[row["id"]]
+
+
+def test_saving_the_volume_card_regrades_the_library(loudness_client):
+    """PUT /api/config must re-derive the stored gains: storing the new target
+    while every measured track keeps the old gain splits the library in two."""
+    conn = db.connect()
+    conn.execute(
+        "UPDATE tracks SET lufs_i = -18.0, true_peak_dbfs = -6.0, gain_db = 6.0, "
+        "loudness_analyzed_at = 1.0, loudness_algo = ?",
+        (loudness.algo_for(loudness.settings()["window_seconds"]),))
+    conn.commit()
+    r = loudness_client.put("/api/config", json={"loudness": {"target_lufs": -14.0}})
+    assert r.status_code == 200
+    gains = [row["gain_db"] for row in conn.execute("SELECT gain_db FROM tracks")]
+    assert gains and all(g == 4.0 for g in gains), gains   # -14 target, +4 dB
 
 
 def test_reset_forgets_every_measurement(analyzed_library):
@@ -292,7 +370,7 @@ def test_loudness_config_roundtrip(loudness_client):
     assert cfg["target_lufs"] == -14.0
     assert cfg["max_boost_db"] == 3.0
     assert cfg["workers"] == 2
-    assert cfg["window_seconds"] == 120            # untouched defaults survive
+    assert cfg["window_seconds"] == 0              # untouched defaults survive
 
 
 def test_analyze_stop_reset_endpoints(loudness_client, has_ffmpeg):
@@ -351,18 +429,26 @@ def test_a_true_peak_that_cannot_be_capped_uses_the_dynamic_chain():
     ceiling would cut past the allowed floor, there is no static gain at all
     (the dynamic chain limits the peak itself) — never a boost over the cap."""
     assert loudness.gain_for(-10.0, 20.0) is None
-    # The cap is applied after the clamp, so nothing can exceed the ceiling.
+    # The cap is applied after the clamp, so nothing can exceed the ceiling —
+    # and whenever a static gain is returned it also lands within tolerance of
+    # the target (a clamped miss returns None instead).
+    target = loudness.settings()["target_lufs"]
     for lufs in (-24.0, -18.0, -12.0, -8.0):
         for peak in (-12.0, -6.0, -1.0, 3.0, 8.0):
             gain = loudness.gain_for(lufs, peak)
-            assert gain is not None
+            if gain is None:
+                continue
             assert peak + gain <= loudness.settings()["true_peak_ceiling"] + 1e-9
+            assert abs(lufs + gain - target) <= loudness._CLAMP_TOLERANCE_LU
 
 
 def test_digital_silence_at_the_gate_is_not_a_maximum_boost():
     assert loudness.gain_for(-70.0) is None      # the gate is inclusive
     assert loudness.gain_for(-70.01) is None
-    assert loudness.gain_for(-69.9) is not None
+    # Just above the gate is a measurement, but nothing that quiet can be
+    # brought near the target by a static gain, so it has none either.
+    assert loudness.gain_for(-69.9) is None
+    assert loudness.gain_for(-20.0) is not None
 
 
 def test_an_unavailable_ffmpeg_leaves_the_library_queued(pending_library, monkeypatch):

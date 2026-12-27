@@ -57,6 +57,15 @@ TIMEOUT_MAX_S = 1800.0
 # letting that through means the quietest possible file gets the biggest boost.
 _SILENCE_FLOOR_LUFS = -70.0
 
+# A clamp is a miss. The static gain exists to land every track on the target;
+# when a cap (max_boost, min_gain, the true-peak ceiling) stops it more than
+# this far short, the static gain does not do that job and the track is better
+# off on the dynamic chain (which lifts and limits on the fly). Measured through
+# the real encoder against the target -16 LUFS: a -33.3 LUFS file capped at
+# max_boost 6 played 11.8 dB UNDER the target and a -3.3 LUFS file capped at
+# min_gain -12 played 0.2 dB over, while the dynamic chain put both at -16.4.
+_CLAMP_TOLERANCE_LU = 1.5
+
 
 def settings() -> dict[str, Any]:
     """Resolved + clamped loudness settings (a mis-set config can never raise)."""
@@ -125,6 +134,11 @@ def gain_for(
                 # on the dynamic chain (which has its own true-peak limiting).
                 return None
             gain = min(gain, cap)
+    if abs(loudness + gain - target) > _CLAMP_TOLERANCE_LU:
+        # A clamp stopped this track short of the target — see
+        # _CLAMP_TOLERANCE_LU: the dynamic chain gets closer than the cap allows,
+        # so there is no static gain for it.
+        return None
     return round(gain, 2)
 
 
@@ -543,6 +557,31 @@ class Analyzer:
 
 
 ANALYZER = Analyzer()
+
+
+def recompute_gains() -> int:
+    """Re-derive every stored gain from its measurement, under the current settings.
+
+    ``gain_db`` is a function of (``lufs_i``, ``true_peak_dbfs``) and four
+    settings: target, ceiling, max boost, min gain. Before this existed, saving
+    the volume card left every already-measured track on the gain it was
+    computed with under the OLD settings while newly measured tracks used the
+    new ones — a library split across two targets, i.e. songs at different
+    levels. No ffmpeg here: the numbers are already in the row.
+
+    Returns the number of measured rows it re-graded.
+    """
+    conn = db.connect()
+    rows = conn.execute(
+        "SELECT id, lufs_i, true_peak_dbfs FROM tracks "
+        "WHERE loudness_analyzed_at IS NOT NULL"
+    ).fetchall()
+    for row in rows:
+        lufs_i = row["lufs_i"]
+        gain = None if lufs_i is None else gain_for(lufs_i, row["true_peak_dbfs"])
+        conn.execute("UPDATE tracks SET gain_db = ? WHERE id = ?", (gain, row["id"]))
+    conn.commit()
+    return len(rows)
 
 
 def analyze_in_background(workers: int | None = None) -> dict[str, Any]:

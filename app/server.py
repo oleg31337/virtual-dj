@@ -750,6 +750,22 @@ async def api_put_config(request: Request):
             "hint": "check the spelling against GET /api/config",
         })
     updated = config.save_config(patch)
+    # A gain is a function of the measurement AND four settings (target,
+    # ceiling, max boost, min gain). Re-derive the stored gains when any of them
+    # changed: otherwise every already-measured track keeps the gain computed
+    # under the old settings while new measurements use the new one, and the
+    # library plays at two different levels.
+    loud_patch = patch.get("loudness")
+    if isinstance(loud_patch, dict):
+        if any(key in loud_patch for key in ("target_lufs", "true_peak_ceiling",
+                                             "max_boost_db", "min_gain_db",
+                                             "enabled")):
+            loudness.recompute_gains()
+        if "window_seconds" in loud_patch:
+            # The analyzed window is part of the measurement id, so every row is
+            # queued again; start the pass so the new window actually takes
+            # effect instead of waiting for a restart.
+            loudness.analyze_in_background()
     # Filter changes should take effect on the next refill. When the program
     # grouping settings change, rebuild the upcoming queue right away so the
     # new theme strategy (genre/artist/decade) is reflected immediately

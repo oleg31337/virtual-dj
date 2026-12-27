@@ -698,17 +698,21 @@ once and then streams it at its own fixed gain:
 gain = target_lufs − integrated_lufs                  # −16 − (−20.1) = +4.1 dB
 gain = min(gain, true_peak_ceiling − true_peak_dbfs)  # never clip
 gain = clamp(gain, min_gain_db, max_boost_db)         # never shout
+# a cap that stops the track >1.5 dB short of the target → no static gain at
+# all: the track plays on the dynamic loudnorm chain, which reaches the target
 ```
 
-Measurement is EBU R128 (`ffmpeg -af ebur128=peak=true`) over the **first 120
-seconds** of each file — the cheapest representative sample — and the result
-(integrated LUFS, true peak, gain) is cached per track, so each file is measured
-once and re-measured only when the file or the settings change. Measured on the
-reference host, one file takes ~390 ms at the default 2 workers and ~170 ms at
-6; for an 8,800-file library that is a **one-off pass of ~1 hour at 2 workers**
-(or ~25–30 minutes at 4–6 — scaling flattens past 4), and effectively nothing
-afterwards for new files. Set `VDJ_LOUDNESS_WORKERS` in `.env` (or the card's
-*Workers* field) to change it.
+Measurement is EBU R128 (`ffmpeg -af ebur128=peak=true`) over the **whole
+file** and the result (integrated LUFS, true peak, gain) is cached per track, so
+each file is measured once and re-measured only when the file or the settings
+change. Over the reference library a whole-file pass is ~1.25 s per track with
+one worker, so about 40 minutes for a 2,000-track folder and ~3 hours for 8,800;
+raise *Workers* (or `VDJ_LOUDNESS_WORKERS`) to shorten it, and it effectively
+costs nothing afterwards for new files. Analyzing only the first 120 s is still
+available (`window_seconds: 120`) but it biases the gain: measured on 50 tracks
+from this library, the 120 s window left 7 of them more than 1.5 dB off target
+(worst +2.4 dB — a song audibly louder than its neighbours), while the whole
+file leaves 0. Median deviation 0.6 dB → 0.0 dB.
 
 The pass is **background and gradual**: a small nice'd worker pool drains the
 "not measured yet" queue while the station keeps streaming, and each track
@@ -739,7 +743,7 @@ in memory, so a container restart resumes the backlog instead of losing it.
 | `true_peak_ceiling` | `-1.5` | Post-gain true-peak ceiling (dBTP) |
 | `max_boost_db` | `6` | Never amplify a quiet track more than this |
 | `min_gain_db` | `-12` | Never attenuate a track more than this |
-| `window_seconds` | `120` | Seconds analyzed from the START of a file (0 = whole file) |
+| `window_seconds` | `0` | Seconds analyzed from the START of a file (0 = the whole song, recommended) |
 | `workers` | `2` | Parallel analyses (each one is single-threaded); set `VDJ_LOUDNESS_WORKERS` in `.env` |
 | `autostart` | `true` | Drain the queue at boot and after every scan |
 
@@ -749,10 +753,13 @@ Notes:
   changing `window_seconds` re-queues the whole library rather than mixing two
   different estimates. "Re-analyze everything" in the card does the same on
   demand.
-- A shorter window is faster but noisier: on the reference library a 60 s
-  mid-track window estimates a track's loudness within ~0.8 dB on average,
-  while the first 120 s averages ~1.4 dB (up to ~4 dB on tracks that start with
-  a long quiet intro). Set `window_seconds: 0` to measure whole files exactly.
+- A shorter window is faster but wrong on any song whose loud part comes after
+  the window: a 160 s track (quiet first 100 s, then loud) measured −20.6 LUFS
+  over 120 s and −14.8 whole, so it got +4.6 dB instead of −1.2 dB and played
+  5 dB over the target. Use `window_seconds: 0` (the default) for exact.
+- Saving this card re-derives every stored gain from its measurement under the
+  new settings (`loudness.recompute_gains()`): changing the target applies to
+  the whole library at once instead of only to tracks measured afterwards.
 - Files that cannot be decoded (or are silent) are marked measured with no gain:
   they keep the dynamic fallback and are never retried in a loop.
 - A row whose file is gone from disk (a stale index) is stamped the same way and

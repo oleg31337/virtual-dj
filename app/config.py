@@ -196,8 +196,16 @@ DEFAULTS: dict[str, Any] = {
         # Never attenuate more than this.
         "min_gain_db": -12.0,
         # Seconds analyzed from the START of each file (0 = analyze the whole
-        # file). The head of a track is the cheapest representative sample.
-        "window_seconds": 120,
+        # file). Default is the WHOLE file: analyzing only the first 120 s
+        # biased the gain whenever a track's loud part comes later. Measured
+        # through the encoder: a 160 s track (100 s at -20 LUFS, then -8 LUFS)
+        # measured -20.6 over a 120 s window vs -14.8 whole, so the gain was
+        # +4.6 dB instead of -1.2 and the song played 5 dB over the target.
+        "window_seconds": 0,
+        # Bookkeeping for the one-time 120 s -> whole-file migration (see
+        # _migrate_loudness_window). Listed here so the strict config API accepts
+        # the key if a client ever round-trips the loudness block.
+        "window_migrated": False,
         # Parallel ffmpeg analyses (each one is single-threaded). Default 2
         # keeps the box responsive while the station streams; set
         # VDJ_LOUDNESS_WORKERS in .env / docker-compose.yml (or the web card)
@@ -494,6 +502,23 @@ def _migrate_tts_settings(stored: dict[str, Any]) -> dict[str, Any]:
     return stored
 
 
+def _migrate_loudness_window(stored: dict[str, Any]) -> bool:
+    """One-time: move a stored 120 s analysis window to whole-file (0).
+
+    120 was the shipped default and it biased the gain on any track whose loud
+    part is past two minutes (measured: 5 dB over the target). The flag makes
+    this run once, so an operator who deliberately sets 120 again keeps it.
+    Returns True when the stored config was changed (the caller persists it).
+    """
+    loud = stored.get("loudness")
+    if not isinstance(loud, dict) or loud.get("window_migrated"):
+        return False
+    if loud.get("window_seconds") == 120:
+        loud["window_seconds"] = 0
+    loud["window_migrated"] = True
+    return True
+
+
 def load_config(force: bool = False) -> dict[str, Any]:
     global _CACHE
     with _LOCK:
@@ -517,7 +542,18 @@ def load_config(force: bool = False) -> dict[str, Any]:
                 log.warning("%s does not hold a JSON object (%s); using defaults",
                             CONFIG_PATH, type(stored).__name__)
                 stored = {}
+        migrated_window = _migrate_loudness_window(stored)
         _CACHE = _deep_merge(DEFAULTS, _migrate_tts_settings(stored))
+        if migrated_window:
+            # Persist the one-time migration (+ its flag) so a deliberate later
+            # choice of the old window is never rewritten again on load.
+            try:
+                tmp = CONFIG_PATH.with_suffix(".tmp")
+                tmp.write_text(json.dumps(_CACHE, indent=2), "utf-8")
+                tmp.replace(CONFIG_PATH)
+            except OSError as exc:
+                log.warning("could not persist the loudness window migration (%s)",
+                            exc)
         return deepcopy(_CACHE)
 
 

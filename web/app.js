@@ -619,7 +619,7 @@ async function loadConfig() {
   $('loudness-tp').value = lo.true_peak_ceiling ?? -1.5;
   $('loudness-boost').value = lo.max_boost_db ?? 6;
   $('loudness-min').value = lo.min_gain_db ?? -12;
-  $('loudness-window').value = lo.window_seconds ?? 120;
+  $('loudness-window').value = lo.window_seconds ?? 0;
   $('loudness-workers').value = lo.workers ?? 2;
 }
 
@@ -1723,7 +1723,7 @@ function wire() {
           true_peak_ceiling: num('loudness-tp', -1.5),
           max_boost_db: num('loudness-boost', 6),
           min_gain_db: num('loudness-min', -12),
-          window_seconds: Math.round(num('loudness-window', 120)),
+          window_seconds: Math.round(num('loudness-window', 0)),
           workers: Math.round(num('loudness-workers', 2)),
         },
       }),
