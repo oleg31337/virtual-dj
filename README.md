@@ -696,11 +696,18 @@ once and then streams it at its own fixed gain:
 
 ```
 gain = target_lufs − integrated_lufs                  # −16 − (−20.1) = +4.1 dB
-gain = min(gain, true_peak_ceiling − true_peak_dbfs)  # never clip
+gain = min(gain, true_peak_ceiling − true_peak_dbfs)  # never clip (wins over the floor)
 gain = clamp(gain, min_gain_db, max_boost_db)         # never shout
-# a cap that stops the track >1.5 dB short of the target → no static gain at
-# all: the track plays on the dynamic loudnorm chain, which reaches the target
 ```
+
+The gain is **one number per song, applied as a constant multiplier for the whole
+song** (`volume=XdB` in the encoder). There is no dynamic processing anywhere in
+the air path: single-pass `loudnorm` adjusts the gain as it goes, which pumps
+inside a song (quiet passages lifted), ramps in at every track start, and gave
+the two sides of a crossfade different gains at the same moment — an audible
+jump in the overlap. A clamp (max boost, min cut, true-peak ceiling) therefore
+keeps the clamped fixed gain instead of handing the file to a dynamic chain: the
+worst case is a very quiet or very loud track, never one that drifts.
 
 Measurement is EBU R128 (`ffmpeg -af ebur128=peak=true`) over the **whole
 file** and the result (integrated LUFS, true peak, gain) is cached per track, so
@@ -716,11 +723,13 @@ file leaves 0. Median deviation 0.6 dB → 0.0 dB.
 
 The pass is **background and gradual**: a small nice'd worker pool drains the
 "not measured yet" queue while the station keeps streaming, and each track
-starts using its gain the moment it has been measured. Tracks not measured yet
-(and everything with the feature switched off) keep the legacy dynamic
-`loudnorm` chain, so volume never gets *worse* during the pass. Because the
-queue is a database query, restarting the app resumes the pass instead of
-starting over.
+starts using its gain the moment it has been measured. A song that reaches the
+air before the pass has reached it is **measured on demand right before it
+plays** (one whole-file pass ≈ 1.25 s, done in the background while the previous
+item is still on air, so the air never waits), so every song — not just the ones
+the pass already covered — plays at one constant level for its whole length.
+Because the queue is a database query, restarting the app resumes the pass
+instead of starting over.
 
 The web UI's **Volume normalization** card shows library-wide progress
 (`6,772 of 10,158 measured (67%)` on the reference library — your numbers will
@@ -738,7 +747,7 @@ in memory, so a container restart resumes the backlog instead of losing it.
 
 | Setting (`loudness.*` in `data/config.json`) | Default | Meaning |
 |---|---|---|
-| `enabled` | `true` | `false` = everything keeps the dynamic `loudnorm` chain |
+| `enabled` | `true` | `false` = songs play at their own recorded level (no gain applied) |
 | `target_lufs` | `-16` | Perceived-loudness target for music |
 | `true_peak_ceiling` | `-1.5` | Post-gain true-peak ceiling (dBTP) |
 | `max_boost_db` | `6` | Never amplify a quiet track more than this |

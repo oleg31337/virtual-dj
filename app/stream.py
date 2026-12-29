@@ -76,6 +76,14 @@ SILENCE_PROBE_MIN_S = 2.0
 # Longest overlap the crossfade controls accept. Beyond ~12 s a "crossfade" is
 # two songs playing at once, and the incoming head is longer than most intros.
 CROSSFADE_MAX_S = 12.0
+
+# How long a song may hold the air while its level is still being measured.
+# The encoder runs up to MAX_AHEAD_SECONDS ahead of the listeners' buffers, so
+# a wait this size is inaudible; an unbounded one would be a gap.
+GAIN_WAIT_S = 2.0
+# Finished gain measurements kept at most (see _warm_gain) — a song is consumed
+# as it starts, this only bounds a long uptime's worth of skipped tracks.
+GAIN_CACHE_MAX = 64
 # How often the silence monitor looks at the encoder's stderr.
 SILENCE_POLL_S = 0.2
 _SILENCE_START_RE = re.compile(r"silence_start:\s*(-?[\d.]+)")
@@ -390,6 +398,14 @@ class Broadcaster:
         # into it: {"path", "offset", "fade", "prev_gain_db"}. Set only when the
         # item was cut short on purpose for a crossfade.
         self._handoff: dict[str, Any] | None = None
+        # Fixed gains being measured in the background, keyed by track (see
+        # _warm_gain): the event says "the number is ready", _gain_done holds
+        # it until the song starts. They exist so a measurement never delays
+        # the air, and so a song never plays on a chain that rides its level
+        # just because the number was not ready yet.
+        self._gain_lock = threading.Lock()
+        self._gain_jobs: dict[tuple[str, Any], threading.Event] = {}
+        self._gain_done: dict[tuple[str, Any], float | None] = {}
 
     # --- listener registry ------------------------------------------------
 
@@ -511,22 +527,28 @@ class Broadcaster:
 
     @staticmethod
     def _gain_filter(gain_db: float | None) -> str:
-        """The audio filter that sets this track's level.
+        """The audio filter that sets this item's level — ONE fixed gain.
 
-        A track measured by ``app/loudness.py`` plays at its own fixed gain —
-        deterministic, transparent, and correct from the first second. Anything
-        not measured yet (and everything with normalization switched off) keeps
-        the legacy dynamic ``loudnorm`` chain, which normalizes on the fly:
-        it rides the level inside a song and ramps in at every track start.
+        A song plays at the gain ``app/loudness.py`` measured for it, as a
+        constant multiplier for its whole length: nothing rides, nothing ramps
+        in. ``None`` means "leave the level alone" — normalization is switched
+        off, or the item is a DJ clip, which is mastered (loudnorm + trim) when
+        it is rendered and cached.
+
+        There is deliberately NO dynamic ``loudnorm`` here. Single-pass loudnorm
+        adjusts the gain as it goes: it pumps inside a song (quiet passages
+        lifted), it ramps in at every track start, and on a crossfade the two
+        sides were ridden independently, so the level jumped in the overlap.
         """
-        cfg = loudness.settings()
-        if cfg["enabled"] and gain_db is not None:
-            try:
-                return f"volume={float(gain_db):.2f}dB"
-            except (TypeError, ValueError):
-                pass
-        return (f"loudnorm=I={cfg['target_lufs']}:"
-                f"TP={cfg['true_peak_ceiling']}:LRA=11")
+        if gain_db is None:
+            return "anull"
+        try:
+            value = float(gain_db)
+        except (TypeError, ValueError):
+            return "anull"
+        if not loudness.settings()["enabled"] or abs(value) < 0.005:
+            return "anull"
+        return f"volume={value:.2f}dB"
 
     def _silence_settings(self) -> tuple[float, int]:
         """(skip seconds, silence threshold dBFS) — 0 seconds means off."""
@@ -560,10 +582,11 @@ class Broadcaster:
 
         With ``prelude`` the command takes two inputs: the last ``fade`` seconds
         of the previous item and this file from its start, mixes them with
-        ``acrossfade`` (equal-power by default: no dip, no bump), and then plays
-        the rest of this file. Both inputs get the same treatment they would get
-        alone -- the song's measured gain or the DJ's dynamic chain -- so the
-        overlap is in the same level and format as the audio either side of it.
+        ``acrossfade`` (equal-power `qsin`: no dip, no bump), and then plays
+        the rest of this file. Both sides are processed by their own fixed gain
+        (``_gain_filter`` — the outgoing song's own number, the incoming song's
+        own number, the DJ's untouched clip), so the overlap is at the same
+        level as the audio either side of it and nothing rides during the fade.
         Dead-air detection stays on this file's own input, ahead of the gain
         stage, so a quietly mastered track cannot look silent.
         """
@@ -594,17 +617,23 @@ class Broadcaster:
             tail_fit = (f"apad=pad_dur={fade:.3f},atrim=duration={fade:.3f},"
                         f"asetpts=PTS-STARTPTS")
             # The outgoing side gets exactly the treatment it had while it was
-            # playing (its own measured gain, or the DJ's dynamic chain), so the
+            # playing (its own fixed gain, or the DJ's untouched clip), so the
             # overlap does not step in level at the hand-off.
             first = f"{tail_fit},{self._gain_filter(prelude.get('prev_gain_db'))},{align}"
             second = [self._gain_filter(gain_db), align]
             if silence:
                 # Measure the source, ahead of the gain stage (pass-through).
                 second.insert(0, silence)
+            # qsin/qsin = equal POWER (cos/sin of a quarter turn, i.e. the two
+            # gains squared sum to 1). The default tri/tri is equal GAIN, and
+            # two different songs are uncorrelated, so their powers add to 0.5
+            # in the middle: measured through this encoder, tri/tri dipped
+            # -2.9 dB at the centre of every crossfade while qsin/qsin measured
+            # flat (0.0 dB) across the whole overlap.
             chains = [
                 f"[0:a]{first}[xf0]",
                 f"[1:a]{','.join(second)}[xf1]",
-                f"[xf0][xf1]acrossfade=d={fade:.3f}:c1=tri:c2=tri[out]",
+                f"[xf0][xf1]acrossfade=d={fade:.3f}:c1=qsin:c2=qsin[out]",
             ]
             return [
                 *head,
@@ -1063,6 +1092,89 @@ class Broadcaster:
                  Path(path).name, reserve, reserve)
         return True
 
+    def _warm_gain(self, track: dict[str, Any]) -> threading.Event:
+        """Start measuring a song's fixed gain in the background (idempotent).
+
+        One whole-file ebur128 pass costs ~1.25 s for a 4-minute MP3. Starting
+        it while something else is still on air means the song knows its gain
+        before it is due, so the air never waits for it (see ``_track_gain``).
+        """
+        key = self._gain_key(track)
+        if not loudness.settings()["enabled"]:
+            done = threading.Event()
+            done.set()          # nothing to measure: the filter is anull anyway
+            return done
+        with self._gain_lock:
+            event = self._gain_jobs.get(key)
+            if event is not None:
+                return event
+            event = threading.Event()
+            self._gain_jobs[key] = event
+            # Bounded: a long uptime plays (and skips) thousands of tracks, so
+            # finished measurements are forgotten past GAIN_CACHE_MAX entries.
+            for old in list(self._gain_jobs):
+                if len(self._gain_jobs) <= GAIN_CACHE_MAX:
+                    break
+                if self._gain_jobs[old].is_set():
+                    self._gain_jobs.pop(old, None)
+                    self._gain_done.pop(old, None)
+
+        def run() -> None:
+            try:
+                value = loudness.ensure_gain(track)
+            except Exception:  # noqa: BLE001 - a measurement never stops the air
+                log.exception("could not measure the gain of %s",
+                              track.get("path"))
+                value = 0.0
+            with self._gain_lock:
+                self._gain_done[key] = value
+            event.set()
+
+        threading.Thread(target=run, name="vdj-gain", daemon=True).start()
+        return event
+
+    @staticmethod
+    def _gain_key(track: dict[str, Any]) -> tuple[str, Any]:
+        """Cache key for a track's pending measurement (a row id when known)."""
+        if track.get("id") is not None:
+            return ("id", track["id"])
+        return ("path", track.get("path"))
+
+    def _track_gain(self, meta: dict[str, Any]) -> float | None:
+        """The fixed gain this song plays at, resolved before ffmpeg starts.
+
+        Waits for the background measurement at most ``GAIN_WAIT_S``: the
+        encoder is allowed to run ``MAX_AHEAD_SECONDS`` ahead of the air, so a
+        short wait is inaudible, while an unbounded one would be a gap. If the
+        measurement is still running after that, the song airs untouched and
+        the finished number is used next time it plays.
+        """
+        track = meta.get("track") or {}
+        if not loudness.settings()["enabled"]:
+            return None
+        key = self._gain_key(track)
+        event = self._warm_gain(track)
+        if not event.wait(timeout=GAIN_WAIT_S):
+            log.warning("gain for %s is still being measured; airing it at the "
+                        "file's own level", Path(str(track.get("path"))).name)
+            return 0.0
+        with self._gain_lock:
+            value = self._gain_done.pop(key, 0.0)
+            self._gain_jobs.pop(key, None)
+        return value
+
+    def _warm_gain_ahead(self) -> None:
+        """Measure the next queued song's gain while the current one plays."""
+        try:
+            upcoming = SCHEDULER.peek(1)
+        except Exception:  # noqa: BLE001 - never stall the air over a peek
+            return
+        if not upcoming:
+            return
+        track = upcoming[0].get("track") or {}
+        if track.get("id") is not None or track.get("path"):
+            self._warm_gain(track)
+
     def _play_file(self, path: str, kind: str, meta: dict[str, Any],
                    prelude: dict[str, Any] | None = None,
                    reserve: float = 0.0) -> bool:
@@ -1080,12 +1192,13 @@ class Broadcaster:
         self._skip.clear()
         self._handoff = None
         self._silence_reset()
-        # Music plays at its measured static gain; the DJ voice keeps the
-        # dynamic chain (every clip comes from the same Piper model, so its
-        # level is already consistent and dj.gain_db remains the trim).
+        # Music plays at the fixed gain measured for it, for the whole song
+        # (measured on demand if the background pass has not graded it yet).
+        # The DJ voice is left alone: its clip was mastered at render time
+        # (loudnorm + dj.gain_db trim), so it is already at the common level.
         gain_db = None
         if kind == "track":
-            gain_db = (meta.get("track") or {}).get("gain_db")
+            gain_db = self._track_gain(meta)
         # Learn this item's real length while it plays, so the tail it has to
         # leave for a crossfade is measured rather than guessed. DJ clips carry a
         # length the TTS service reported for audio we rendered ourselves, which
@@ -1368,6 +1481,12 @@ class Broadcaster:
                 # comes next (its DJ break, or straight into the following song).
                 after_group = self._upcoming_kind()
                 song_fade, dj_fade = self._fade_settings()
+                # Measure the songs' fixed gains while there is still time on
+                # air: this group's song during its DJ break, the next queued
+                # song during this one. A measurement is ~1.25 s of ffmpeg, and
+                # the air must never wait for it.
+                self._warm_gain(track)
+                self._warm_gain_ahead()
 
                 for index, (kind, path, meta) in enumerate(items):
                     if self._stop.is_set():

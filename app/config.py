@@ -179,11 +179,11 @@ DEFAULTS: dict[str, Any] = {
     # measured ONCE (integrated loudness + true peak) and then played with a
     # fixed gain, so loud songs are pulled down and quiet ones lifted to one
     # common target instead of being ridden dynamically within the song.
-    # Measurement runs in the background at low priority; a track that has not
-    # been measured yet keeps the legacy dynamic loudnorm chain.
+    # Measurement runs in the background at low priority; a track the pass has
+    # not reached yet is measured on demand just before it airs, so no song
+    # ever plays on a chain that rides its level.
     "loudness": {
-        # Off = everything keeps the legacy dynamic loudnorm chain (the exact
-        # behaviour before this feature existed).
+        # Off = songs play at their own recorded level (no gain applied).
         "enabled": True,
         # Perceived-loudness target for music. -16 LUFS ≈ what the old
         # dynamic loudnorm chain produced, so overall level does not shift.

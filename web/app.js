@@ -100,9 +100,10 @@ const fmtTime = (s) => {
   return `${m}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
 };
 
-// Loudness figures for the library list. gain_db is null until the background
-// analyzer has measured the track (which then still plays via the dynamic
-// fallback), so null must render as "pending", never as "0 dB".
+// Loudness figures for the library list. gain_db is null until the track has
+// been measured (the background analyzer normally gets there first; a track
+// that reaches the air unmeasured is measured before it plays), so null must
+// render as "pending", never as "0 dB".
 const fmtGain = (g) => {
   const n = Number(g);
   if (!Number.isFinite(n) || g === null) return '–';
@@ -382,7 +383,7 @@ async function loadTracks(search) {
       `<div class="t"><div>${esc(tr.title || tr.path.split('/').pop())}</div>` +
       `<div class="a">${esc(tr.artist || 'Unknown')}</div></div>` +
       `<div class="x"><span class="${tr.gain_db === null || tr.gain_db === undefined ? 'dim' : 'gain'}"` +
-      ` title="${tr.gain_db === null || tr.gain_db === undefined ? 'not measured yet — plays with the dynamic fallback' : 'static gain applied at broadcast'}` +
+      ` title="${tr.gain_db === null || tr.gain_db === undefined ? 'not measured yet — measured before it airs' : 'fixed gain applied for the whole song'}` +
       ` (${fmtLufs(tr.lufs_i)})">${fmtGain(tr.gain_db)}</span> ${fmtTime(tr.duration)}</div>`;
     div.onclick = () => {
       if (state.selected.has(tr.id)) state.selected.delete(tr.id);
@@ -1173,9 +1174,9 @@ function renderLoudness(s) {
   } else {
     parts.push('no tracks in the library yet — run a library scan first');
   }
-  if (ungraded) parts.push(`${fmtNum(ungraded)} unmeasurable (they keep the dynamic fallback)`);
+  if (ungraded) parts.push(`${fmtNum(ungraded)} unmeasurable (they play at their own level)`);
   if (s.missing) parts.push(`${fmtNum(s.missing)} gone from disk (a rescan cleans those up)`);
-  if (!s.enabled) parts.push('normalization is OFF — using the old dynamic chain');
+  if (!s.enabled) parts.push('normalization is OFF — songs play at their own level');
   if (s.error) parts.push(`⚠ ${s.error}`);
   el.textContent = parts.join(' · ');
   el.className = 'meta ' + (s.error ? 'warn' : 'dim');

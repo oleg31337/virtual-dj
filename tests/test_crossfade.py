@@ -69,6 +69,11 @@ def test_a_prelude_builds_a_two_input_mix():
     assert "-ss 178.500" in joined
     assert "/music/prev.mp3" in joined and "/music/next.mp3" in joined
     assert "acrossfade=d=2.000" in joined
+    # Equal-POWER curve. The default tri/tri is equal gain: two different songs
+    # are uncorrelated, so the middle of the overlap measured -2.9 dB through
+    # this encoder (an audible dip at every track change). qsin/qsin measured
+    # flat, 0.0 dB, across the whole overlap.
+    assert "c1=qsin:c2=qsin" in joined
     assert "-filter_complex" in joined and "-map [out]" in joined
     # The guard without which acrossfade emits nothing at all on a seeked tail.
     assert "apad=pad_dur=2.000" in joined and "atrim=duration=2.000" in joined

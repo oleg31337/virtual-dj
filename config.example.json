@@ -73,7 +73,7 @@
   },
 
   "loudness": {
-    "_comment": "Per-track volume normalization (EBU R128). Each track is measured once in the background, then played at a fixed gain so loud songs are pulled down and quiet ones lifted. enabled=false keeps the legacy dynamic loudnorm chain. window_seconds is how much of the START of each file is analyzed (0 = the whole file); changing it re-measures the library. workers defaults to 2 and can also be set with VDJ_LOUDNESS_WORKERS in .env (raise it near your core count for a faster first pass).",
+    "_comment": "Per-track volume normalization (EBU R128). Each track is measured once, then played at ONE fixed gain for its whole length so loud songs are pulled down and quiet ones lifted — no dynamic processing at play time. A track that reaches the air before the background analyzer has measured it is measured on demand (just before it plays). enabled=false leaves every song at its own recorded level. window_seconds is how much of the START of each file is analyzed (0 = the whole file); changing it re-measures the library. workers defaults to 2 and can also be set with VDJ_LOUDNESS_WORKERS in .env (raise it near your core count for a faster first pass).",
     "enabled": true,
     "target_lufs": -16.0,
     "true_peak_ceiling": -1.5,

@@ -35,26 +35,26 @@ def test_true_peak_cap_prevents_clipping():
     # A loud, already-clipped source is only ever attenuated.
     assert loudness.gain_for(-7.0, 1.5) == -9.0
     # A quiet track that is already peaking hot cannot take the full boost: +4
-    # would push a -2.0 dBFS peak over the -1.5 ceiling. The cap holds, but the
-    # track would land far short of the target, so it gets NO static gain and
-    # stays on the dynamic chain (measured: a static +0.5 put such material
-    # 3.5 dB under target where the dynamic chain reaches it).
-    assert loudness.gain_for(-20.0, -2.0) is None
-    # A cap that still lands within the tolerance keeps the static gain: needs
-    # +5.2, capped at +4.7, on-air -16.3.
+    # would push a -2.0 dBFS peak over the -1.5 ceiling. The ceiling wins over
+    # the target — the track still gets a FIXED gain (+0.5), it just lands
+    # 3.5 dB under target. A dynamic chain would reach the target by riding the
+    # level inside the song, which is the one thing this must not do.
+    assert loudness.gain_for(-20.0, -2.0) == 0.5
+    # A cap that still lands on target keeps the full gain: needs +5.2, capped
+    # at +4.7, on-air -16.3.
     assert loudness.gain_for(-21.2, -6.2) == 4.7
 
 
 def test_boost_and_cut_caps():
-    # The caps still bound the gain...
+    # The caps bound the gain...
     assert loudness.gain_for(-22.0, None) == 6.0      # max_boost, lands on target
     assert loudness.gain_for(-3.4, None) == -12.0     # min_gain, -15.4 on air
-    # ...but a track a cap stops far short of the target gets no static gain:
-    # 11.8 dB under (measured) is not normalization, and the dynamic chain gets
-    # within a fraction of a dB of the target instead.
-    assert loudness.gain_for(-40.0, None) is None     # needs +24, capped +6
-    assert loudness.gain_for(0.0, None) is None       # needs -16, capped -12
-    assert loudness.gain_for(-1.0, None) is None      # needs -15, capped -12
+    # ...and a track a cap stops short of the target keeps its clamped FIXED
+    # gain: no amount of clamping may hand it to a chain that rides the level
+    # (that pumped inside the song and jumped across crossfades).
+    assert loudness.gain_for(-40.0, None) == 6.0      # needs +24, capped +6
+    assert loudness.gain_for(0.0, None) == -12.0      # needs -16, capped -12
+    assert loudness.gain_for(-1.0, None) == -12.0     # needs -15, capped -12
 
 
 def test_unmeasurable_inputs_yield_no_gain():
@@ -231,9 +231,13 @@ def test_gains_are_regraded_when_the_target_changes(analyzed_library):
         "WHERE lufs_i IS NOT NULL").fetchall()
     for row in rows:
         assert row["gain_db"] == loudness.gain_for(row["lufs_i"],
-                                                   row["true_peak_dbfs"])
-        if before[row["id"]] is not None:
-            assert row["gain_db"] is None or row["gain_db"] > before[row["id"]]
+                                                  row["true_peak_dbfs"])
+        old = before[row["id"]]
+        if old is not None:
+            # A higher target never lowers a gain; rows already sitting on a cap
+            # (max boost / the true-peak ceiling) stay where they are.
+            assert row["gain_db"] >= old
+    assert any(row["gain_db"] > (before[row["id"]] or -99.0) for row in rows)
 
 
 def test_saving_the_volume_card_regrades_the_library(loudness_client):
@@ -281,47 +285,180 @@ def test_encode_args_use_static_gain_when_measured():
     assert "loudnorm" not in filters
 
 
-def test_encode_args_fall_back_to_dynamic_loudnorm():
-    # No measurement yet -> the legacy dynamic chain (unchanged behaviour).
-    args = Broadcaster()._encode_args("/tmp/x.mp3")
-    filters = _gain_chain(args)
-    assert filters.startswith("loudnorm=")
-    assert "I=-16.0" in filters
+def test_encode_args_never_use_a_dynamic_chain():
+    """One fixed gain or nothing: a single-pass loudnorm rides the level inside
+    the song and pumps. No input may put a dynamic filter on the air."""
+    b = Broadcaster()
+    for gain in (None, 0.0, "not-a-number", 3.5):
+        args = b._encode_args("/tmp/x.mp3", gain_db=gain)  # type: ignore[arg-type]
+        assert "loudnorm" not in args[args.index("-af") + 1]
+    assert _gain_chain(b._encode_args("/tmp/x.mp3")) == "anull"
+    assert _gain_chain(b._encode_args("/tmp/x.mp3", gain_db=0.0)) == "anull"
+    assert _gain_chain(b._encode_args("/tmp/x.mp3", gain_db="junk")) == "anull"  # type: ignore[arg-type]
 
 
 def test_disabled_normalization_ignores_measured_gains():
     config.save_config({"loudness": {"enabled": False}})
     args = Broadcaster()._encode_args("/tmp/x.mp3", gain_db=-4.2)
-    assert "loudnorm" in _gain_chain(args)
+    chain = _gain_chain(args)
+    assert "volume" not in chain
+    assert "loudnorm" not in chain
 
 
-def test_encode_args_tolerate_a_junk_gain():
-    args = Broadcaster()._encode_args("/tmp/x.mp3", gain_db="not-a-number")  # type: ignore[arg-type]
-    assert "loudnorm" in args[args.index("-af") + 1]
+def test_crossfade_uses_each_side_s_own_fixed_gain():
+    """Both sides of an overlap play at the gain they play at alone, so the
+    level neither steps nor drifts during the fade (it used to run two dynamic
+    chains side by side)."""
+    args = Broadcaster()._encode_args(
+        "/music/next.mp3", gain_db=-2.5,
+        prelude={"path": "/music/prev.mp3", "offset": 178.0, "fade": 2.0,
+                 "prev_gain_db": -6.0},
+    )
+    graph = args[args.index("-filter_complex") + 1]
+    assert "loudnorm" not in graph
+    assert "volume=-6.00dB" in graph          # the outgoing song
+    assert "volume=-2.50dB" in graph          # the incoming song
+    assert "acrossfade=d=2.000" in graph
 
 
-def test_play_file_uses_the_track_gain_only_for_music(music_dir, has_ffmpeg,
-                                                      monkeypatch):
+def test_play_file_resolves_the_gain_per_song(music_dir, has_ffmpeg, monkeypatch):
+    """A song asks for its own measured gain; a DJ clip is left alone (it was
+    mastered, and trimmed by dj.gain_db, when it was rendered)."""
     b = Broadcaster()
     seen: dict[str, object] = {}
     original = b._encode_args
 
     def spy(path, gain_db=None, prelude=None):
         seen["gain_db"] = gain_db
-        seen["prelude"] = prelude
         return original(path, gain_db=gain_db, prelude=prelude)
 
+    asked: list[object] = []
+
+    def fake_gain(track):
+        asked.append(track.get("id"))
+        return -3.5
+
+    monkeypatch.setattr(loudness, "ensure_gain", fake_gain)
     monkeypatch.setattr(b, "_encode_args", spy)
     b.add_listener()
 
-    music = {"path": str(music_dir / "a.mp3"), "title": "Alpha", "gain_db": -3.5}
+    music = {"id": 7, "path": str(music_dir / "a.mp3"), "title": "Alpha"}
     b._play_file(music["path"], "track", {"track": music})
     assert seen["gain_db"] == -3.5
+    assert asked == [7]
 
-    # The DJ voice keeps the dynamic chain (one Piper model -> consistent).
     b._play_file(music["path"], "dj",
                  {"track": music, "dj_text": "hello"})
     assert seen["gain_db"] is None
+    assert asked == [7]                        # the DJ clip was not measured
+
+
+# --- the gain for the air: resolved per song, measured on demand -----------
+
+
+def test_ensure_gain_measures_a_song_that_was_never_analyzed(music_dir, has_ffmpeg):
+    """The air never waits for the background pass: a song with no measurement
+    is measured here, stored, and plays at THAT fixed gain for its whole
+    length (the alternative used to be a dynamic chain that rode the level)."""
+    config.save_config({"music_dir": str(music_dir)})
+    library.scan_library(str(music_dir))
+    loudness.ANALYZER.stop()
+    row = db.connect().execute(
+        "SELECT id, path, gain_db FROM tracks WHERE path LIKE '%a.mp3'"
+    ).fetchone()
+    assert row is not None and row["gain_db"] is None
+    assert loudness.ANALYZER.queue_size() == 3        # nothing analyzed yet
+
+    gain = loudness.ensure_gain({"id": row["id"], "path": row["path"]})
+
+    assert gain is not None
+    stored = db.connect().execute(
+        "SELECT lufs_i, true_peak_dbfs, gain_db, loudness_algo FROM tracks "
+        "WHERE id = ?", (row["id"],),
+    ).fetchone()
+    assert stored["lufs_i"] is not None
+    assert stored["gain_db"] == pytest.approx(gain)
+    assert stored["gain_db"] == pytest.approx(
+        loudness.gain_for(stored["lufs_i"], stored["true_peak_dbfs"]))
+    assert stored["loudness_algo"] == loudness.algo_for(
+        loudness.settings()["window_seconds"])
+    assert loudness.ANALYZER.queue_size() == 2        # one fewer for the pass
+
+
+def test_ensure_gain_reads_the_stored_row_without_measuring(analyzed_library,
+                                                            monkeypatch):
+    """The normal path costs one SELECT and zero ffmpeg."""
+    row = db.connect().execute(
+        "SELECT id, path, gain_db FROM tracks WHERE path LIKE '%a.mp3'"
+    ).fetchone()
+    assert row["gain_db"] is not None
+
+    def no_measure(*args, **kwargs):
+        raise AssertionError("a graded track must not be measured again")
+
+    monkeypatch.setattr(loudness, "measure", no_measure)
+    track = {"id": row["id"], "path": row["path"]}
+    assert loudness.ensure_gain(track) == pytest.approx(row["gain_db"])
+
+
+def test_ensure_gain_grades_a_measured_row_stored_without_a_gain(analyzed_library):
+    """A row measured under the old policy (lufs + peak stored, no gain) must
+    not cost a second ffmpeg pass — the numbers are already in the row."""
+    row = db.connect().execute(
+        "SELECT id, path, gain_db FROM tracks WHERE path LIKE '%a.mp3'"
+    ).fetchone()
+    conn = db.connect()
+    conn.execute("UPDATE tracks SET gain_db = NULL WHERE id = ?", (row["id"],))
+    conn.commit()
+
+    gain = loudness.ensure_gain({"id": row["id"], "path": row["path"]})
+
+    assert gain is not None and gain != 0.0
+    stored = db.connect().execute(
+        "SELECT gain_db FROM tracks WHERE id = ?", (row["id"],)).fetchone()
+    assert stored["gain_db"] == pytest.approx(gain)
+
+
+def test_ensure_gain_is_none_when_normalization_is_off(music_dir, has_ffmpeg):
+    config.save_config({"loudness": {"enabled": False}})
+    assert loudness.ensure_gain({"id": 1, "path": str(music_dir / "a.mp3")}) is None
+
+
+def test_ensure_gain_airs_an_unmeasurable_file_untouched(tmp_path, has_ffmpeg):
+    """Garbage or a vanished file: 0 dB (its own level), never a boost and
+    never a dynamic chain."""
+    junk = tmp_path / "broken.mp3"
+    junk.write_bytes(b"not audio at all " * 200)
+    assert loudness.ensure_gain({"path": str(junk)}) == 0.0
+    assert loudness.ensure_gain({"path": str(tmp_path / "gone.mp3")}) == 0.0
+
+
+def test_broadcaster_uses_the_warmed_gain(monkeypatch):
+    b = Broadcaster()
+    monkeypatch.setattr(loudness, "ensure_gain", lambda track: -5.25)
+    assert b._track_gain({"track": {"id": 42, "path": "/x.mp3"}}) == -5.25
+
+
+def test_broadcaster_never_waits_unbounded_for_a_gain(monkeypatch):
+    """A measurement that outruns GAIN_WAIT_S must not hold the air: the song
+    plays at its own level and the finished number is used next time."""
+    from app import stream
+
+    gate = threading.Event()
+
+    def slow(track):
+        gate.wait(timeout=10)
+        return -5.25
+
+    monkeypatch.setattr(loudness, "ensure_gain", slow)
+    monkeypatch.setattr(stream, "GAIN_WAIT_S", 0.2)
+    b = Broadcaster()
+    started = time.monotonic()
+    assert b._track_gain({"track": {"id": 43, "path": "/x.mp3"}}) == 0.0
+    assert time.monotonic() - started < 3.0
+    gate.set()
+    # Once ready, the same track's number is there without a new measurement.
+    assert b._track_gain({"track": {"id": 43, "path": "/x.mp3"}}) == -5.25
 
 
 # --- HTTP API ---------------------------------------------------------------
@@ -341,6 +478,10 @@ def loudness_client(music_dir, has_ffmpeg, monkeypatch):
     monkeypatch.setattr(BROADCASTER, "stop", lambda: None)
     monkeypatch.setattr(SCHEDULER, "start", lambda: None)
     SCHEDULER.clear()
+    # A fresh app process has no run counters; the module-level analyzer may
+    # still carry the totals of an earlier test's pass in this process.
+    loudness.ANALYZER.stop()
+    loudness.ANALYZER.total = loudness.ANALYZER.analyzed = 0
     with TestClient(server.app) as c:
         yield c
     loudness.ANALYZER.stop()
@@ -424,31 +565,30 @@ def _drain(analyzer, timeout_s=60.0) -> None:
         time.sleep(0.1)
 
 
-def test_a_true_peak_that_cannot_be_capped_uses_the_dynamic_chain():
-    """The true-peak cap is a promise: for a source so hot that holding the
-    ceiling would cut past the allowed floor, there is no static gain at all
-    (the dynamic chain limits the peak itself) — never a boost over the cap."""
-    assert loudness.gain_for(-10.0, 20.0) is None
-    # The cap is applied after the clamp, so nothing can exceed the ceiling —
-    # and whenever a static gain is returned it also lands within tolerance of
-    # the target (a clamped miss returns None instead).
+def test_a_true_peak_that_cannot_be_capped_still_gets_a_fixed_gain():
+    """The true-peak cap is a promise and it wins over the cut floor: a source
+    so hot that holding the ceiling needs a deeper cut than min_gain_db gets
+    that cut anyway. A very quiet airing is a much smaller sin than a clipped
+    one — and handing the file to a dynamic chain (which used to happen here)
+    is not an option: it rides the level inside the song."""
+    assert loudness.gain_for(-10.0, 20.0) == -21.5     # ceiling -1.5 - 20
     target = loudness.settings()["target_lufs"]
     for lufs in (-24.0, -18.0, -12.0, -8.0):
         for peak in (-12.0, -6.0, -1.0, 3.0, 8.0):
             gain = loudness.gain_for(lufs, peak)
-            if gain is None:
-                continue
+            assert gain is not None                # measurable => a fixed gain
             assert peak + gain <= loudness.settings()["true_peak_ceiling"] + 1e-9
-            assert abs(lufs + gain - target) <= loudness._CLAMP_TOLERANCE_LU
+            assert abs(lufs + gain - target) <= max(
+                loudness.settings()["max_boost_db"],
+                abs(loudness.settings()["min_gain_db"])) + abs(peak) + 1e-9
 
 
 def test_digital_silence_at_the_gate_is_not_a_maximum_boost():
     assert loudness.gain_for(-70.0) is None      # the gate is inclusive
     assert loudness.gain_for(-70.01) is None
-    # Just above the gate is a measurement, but nothing that quiet can be
-    # brought near the target by a static gain, so it has none either.
-    assert loudness.gain_for(-69.9) is None
-    assert loudness.gain_for(-20.0) is not None
+    # Anything above the gate is a measurement and plays at its fixed gain.
+    assert loudness.gain_for(-69.9) == 6.0
+    assert loudness.gain_for(-20.0) == 4.0
 
 
 def test_an_unavailable_ffmpeg_leaves_the_library_queued(pending_library, monkeypatch):

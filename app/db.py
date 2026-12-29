@@ -115,9 +115,9 @@ _ADDED_COLUMNS = (
     ("tracks", "meta_source", "TEXT"),
     ("tracks", "ai_resolved", "INTEGER NOT NULL DEFAULT 0"),
     ("tracks", "ai_genre", "INTEGER NOT NULL DEFAULT 0"),
-    # Loudness normalization (EBU R128). ``gain_db`` is the static gain the
-    # broadcaster applies; NULL means "not measured yet" so playback falls
-    # back to the dynamic loudnorm chain.
+    # Loudness normalization (EBU R128). ``gain_db`` is the fixed gain the
+    # broadcaster applies for the whole song; NULL means "not measured yet"
+    # (measured on demand before the song airs — see loudness.ensure_gain).
     ("tracks", "lufs_i", "REAL"),
     ("tracks", "true_peak_dbfs", "REAL"),
     ("tracks", "gain_db", "REAL"),

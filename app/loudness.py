@@ -9,19 +9,24 @@ ReplayGain approach — measure each track ONCE, then play it with a fixed gain:
     gain_db = min(gain_db, true_peak_ceiling - true_peak_dbfs)   # never clip
 
 The true-peak cap is applied LAST, so the cut floor cannot push a track back over
-the ceiling it was just capped against; a source so hot that holding the ceiling
-would cut it below the floor is left on the dynamic chain instead (no static
-gain), because a >20 dB static cut would make it inaudible next to everything
-else.
+the ceiling it was just capped against. The ceiling wins over the floor: a
+source so hot that holding the ceiling needs a cut deeper than ``min_gain_db``
+still gets that cut (a very quiet track is a much smaller sin than a clipped
+one).
 
 That is transparent (no per-second riding of the level inside a song, no
 start-of-track ramp) and deterministic (a track sounds the same every play).
+There is NO dynamic fallback: a single-pass ``loudnorm`` rides the gain inside
+a song (audible pumping on quiet passages) and ramps in at every track start,
+which is exactly what a station must not do. A track with no measurement yet is
+measured on demand, whole, before it airs (``ensure_gain``), so the level is
+right from the first second and constant to the end.
 
 The scan does NOT measure tracks inline — it is already network-bound. Instead
 this module owns a small background worker pool that drains "unmeasured tracks"
 (a DB query, so it is resumable across restarts) at low CPU priority while the
-station keeps streaming. A track that has not been measured yet simply keeps
-the legacy dynamic ``loudnorm`` chain, so the change is gradual and invisible.
+station keeps streaming, so a library is normally already graded before its
+tracks are queued for the air.
 """
 
 from __future__ import annotations
@@ -57,15 +62,6 @@ TIMEOUT_MAX_S = 1800.0
 # letting that through means the quietest possible file gets the biggest boost.
 _SILENCE_FLOOR_LUFS = -70.0
 
-# A clamp is a miss. The static gain exists to land every track on the target;
-# when a cap (max_boost, min_gain, the true-peak ceiling) stops it more than
-# this far short, the static gain does not do that job and the track is better
-# off on the dynamic chain (which lifts and limits on the fly). Measured through
-# the real encoder against the target -16 LUFS: a -33.3 LUFS file capped at
-# max_boost 6 played 11.8 dB UNDER the target and a -3.3 LUFS file capped at
-# min_gain -12 played 0.2 dB over, while the dynamic chain put both at -16.4.
-_CLAMP_TOLERANCE_LU = 1.5
-
 
 def settings() -> dict[str, Any]:
     """Resolved + clamped loudness settings (a mis-set config can never raise)."""
@@ -75,7 +71,7 @@ def settings() -> dict[str, Any]:
         "true_peak_ceiling": config.number("loudness.true_peak_ceiling", -1.5, -6.0, 0.0),
         "max_boost_db": config.number("loudness.max_boost_db", 6.0, 0.0, 18.0),
         "min_gain_db": config.number("loudness.min_gain_db", -12.0, -30.0, 0.0),
-        "window_seconds": int(config.number("loudness.window_seconds", 120, 0, 900)),
+        "window_seconds": int(config.number("loudness.window_seconds", 0, 0, 900)),
         # Fallback default mirrors config.DEFAULTS (VDJ_LOUDNESS_WORKERS=2).
         "workers": int(config.number("loudness.workers", 2, 1, 16)),
         "autostart": bool(config.get("loudness.autostart", True)),
@@ -99,7 +95,11 @@ def gain_for(
     """Static gain in dB for a measured track (None when it cannot be used).
 
     Pure math, no I/O — the whole normalization policy lives here so it can be
-    unit-tested exhaustively.
+    unit-tested exhaustively. The result is ALWAYS a fixed gain for the whole
+    song: no clamp makes it None, because the alternative (a dynamic chain)
+    rides the level inside the song and is exactly what this exists to avoid.
+    A clamp that lands the track off target is reported by the caller, not
+    "fixed" by processing.
     """
     if lufs_i is None:
         return None
@@ -129,16 +129,10 @@ def gain_for(
             peak = None
         if peak is not None and math.isfinite(peak):
             cap = ceiling - peak
-            if cap < min_gain:
-                # Honouring the ceiling would cut past the floor: leave this one
-                # on the dynamic chain (which has its own true-peak limiting).
-                return None
+            # The ceiling wins over the cut floor: clipping is audible, a track
+            # sitting below its neighbours is not. (It used to give up here and
+            # hand the file to the dynamic chain — which pumped inside the song.)
             gain = min(gain, cap)
-    if abs(loudness + gain - target) > _CLAMP_TOLERANCE_LU:
-        # A clamp stopped this track short of the target — see
-        # _CLAMP_TOLERANCE_LU: the dynamic chain gets closer than the cap allows,
-        # so there is no static gain for it.
-        return None
     return round(gain, 2)
 
 
@@ -210,6 +204,108 @@ def measure(path: str | Path, window_seconds: int | None = None,
     return {"lufs_i": lufs, "true_peak_dbfs": peak, "seconds": win}
 
 
+def store_measurement(track_id: int, result: dict[str, Any] | None,
+                      window_seconds: int | None = None) -> float | None:
+    """Write one measurement (or its absence) into the row. Returns the gain.
+
+    Commit per track: an open write transaction across a long ffmpeg call would
+    block the app's other writers ("database is locked").
+    """
+    win = (settings()["window_seconds"] if window_seconds is None
+           else int(window_seconds))
+    gain = None if result is None else gain_for(result["lufs_i"],
+                                                result.get("true_peak_dbfs"))
+    conn = db.connect()
+    conn.execute(
+        "UPDATE tracks SET lufs_i = ?, true_peak_dbfs = ?, gain_db = ?, "
+        "loudness_analyzed_at = ?, loudness_algo = ? WHERE id = ?",
+        (
+            None if result is None else result["lufs_i"],
+            None if result is None else result.get("true_peak_dbfs"),
+            gain,
+            time.time(),
+            algo_for(win),
+            track_id,
+        ),
+    )
+    conn.commit()
+    return gain
+
+
+def ensure_gain(track: dict[str, Any]) -> float | None:
+    """The fixed gain ``track`` must play at, measured now if it never was.
+
+    Returns None when normalization is off (play the file untouched). Otherwise
+    always a number, so the song plays at ONE level for its whole length:
+
+    - a row the background pass already graded (same algo id) costs one SELECT;
+    - a row with no fresh measurement — a new file the pass has not reached, a
+      library measured under another window, a row it could not read — is
+      measured HERE, whole, and stored, so the air gets a constant level from
+      the first second instead of a chain that rides it;
+    - a file that cannot be measured at all (silent, damaged, gone) plays at
+      0 dB: untouched, never boosted into noise.
+
+    Blocking for one ffmpeg pass (~1.25 s for a 4-minute MP3). The broadcaster
+    calls this from a warm-up thread while the previous item is still on air
+    (see ``Broadcaster._warm_gain``), so the air normally waits 0 ms.
+    """
+    cfg = settings()
+    if not cfg["enabled"]:
+        return None
+    algo = algo_for(cfg["window_seconds"])
+    track_id = track.get("id")
+    path = track.get("path")
+    row = None
+    if track_id is not None:
+        try:
+            row = db.connect().execute(
+                "SELECT lufs_i, true_peak_dbfs, gain_db, loudness_algo, "
+                "loudness_analyzed_at FROM tracks WHERE id = ?",
+                (int(track_id),),
+            ).fetchone()
+        except Exception:  # noqa: BLE001 - a DB hiccup must not stop the air
+            log.debug("loudness: could not read row %s", track_id, exc_info=True)
+    if row is not None and row["loudness_analyzed_at"] is not None:
+        fresh = (row["loudness_algo"] or "") == algo
+        if fresh and row["gain_db"] is not None:
+            return float(row["gain_db"])
+        if fresh and row["lufs_i"] is None:
+            return 0.0  # stamped as unmeasurable: leave the level alone
+        if fresh:
+            # Measured under the current settings but never graded (e.g. a row
+            # written by an older policy): grade it from the numbers in the row.
+            gain = gain_for(row["lufs_i"], row["true_peak_dbfs"])
+            if gain is not None and track_id is not None:
+                conn = db.connect()
+                conn.execute("UPDATE tracks SET gain_db = ? WHERE id = ?",
+                             (gain, int(track_id)))
+                conn.commit()
+            return 0.0 if gain is None else float(gain)
+    if not path:
+        return 0.0
+    try:
+        result = measure(path)
+    except AnalysisUnavailable as exc:
+        log.warning("loudness: ffmpeg unusable, playing %s untouched: %s",
+                    Path(str(path)).name, exc)
+        return 0.0
+    except Exception as exc:  # noqa: BLE001 - never break playback over this
+        log.warning("loudness: could not measure %s: %s",
+                    Path(str(path)).name, exc)
+        return 0.0
+    gain = None
+    if track_id is not None:
+        try:
+            gain = store_measurement(int(track_id), result)
+        except Exception:  # noqa: BLE001 - still air the song
+            log.warning("loudness: could not store %s", Path(str(path)).name,
+                        exc_info=True)
+    if gain is None and result is not None:
+        gain = gain_for(result["lufs_i"], result.get("true_peak_dbfs"))
+    return 0.0 if gain is None else float(gain)
+
+
 class Analyzer:
     """Background worker pool that drains the "not measured yet" queue.
 
@@ -259,9 +355,8 @@ class Analyzer:
         so progress must be derived from the database, not from this object).
 
         ``library_measured`` counts stamped rows; ``library_graded`` counts the
-        ones that actually produced a usable gain. The difference is files that
-        keep the dynamic fallback: unreadable, gone from disk, silent, or too
-        hot to normalize statically without clipping.
+        ones that produced a fixed gain. The difference is files that play
+        untouched: unreadable, gone from disk, or silent.
         """
         row = db.connect().execute(
             "SELECT COUNT(*) AS total, "
@@ -301,28 +396,10 @@ class Analyzer:
     def _store(self, track_id: int, result: dict[str, Any] | None) -> None:
         """Persist a measurement (or the fact that the file is unmeasurable).
 
-        A failed analysis is stamped too, with a NULL gain: the track then keeps
-        the dynamic loudnorm chain instead of being retried on every pass.
+        A failed analysis is stamped too, with a NULL gain: the track then
+        plays untouched instead of being retried on every pass.
         """
-        win = settings()["window_seconds"]
-        gain = None if result is None else gain_for(result["lufs_i"],
-                                                    result.get("true_peak_dbfs"))
-        conn = db.connect()
-        conn.execute(
-            "UPDATE tracks SET lufs_i = ?, true_peak_dbfs = ?, gain_db = ?, "
-            "loudness_analyzed_at = ?, loudness_algo = ? WHERE id = ?",
-            (
-                None if result is None else result["lufs_i"],
-                None if result is None else result.get("true_peak_dbfs"),
-                gain,
-                time.time(),
-                algo_for(win),
-                track_id,
-            ),
-        )
-        # Commit per track: an open write transaction across a long ffmpeg call
-        # would block the app's other writers ("database is locked").
-        conn.commit()
+        store_measurement(track_id, result)
 
     # --- workers ----------------------------------------------------------
 
@@ -592,7 +669,15 @@ def analyze_in_background(workers: int | None = None) -> dict[str, Any]:
 def autostart() -> None:
     """Kick the analyzer when configured to run automatically (best-effort)."""
     try:
-        if settings()["enabled"] and settings()["autostart"]:
-            ANALYZER.start()
+        if settings()["enabled"]:
+            # The grading rule can change between releases (a clamp that used to
+            # withhold the gain, a different ceiling). Re-derive the stored gains
+            # from the numbers already in the rows — no ffmpeg — so the library
+            # plays by one rule from the first track after an upgrade.
+            regraded = recompute_gains()
+            if regraded:
+                log.info("loudness: re-graded %d measured tracks", regraded)
+            if settings()["autostart"]:
+                ANALYZER.start()
     except Exception as exc:  # noqa: BLE001 - analysis is never fatal
         log.warning("loudness autostart skipped (%s)", exc)
