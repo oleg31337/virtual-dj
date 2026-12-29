@@ -121,12 +121,119 @@ const fmtNum = (n) => Number(n || 0).toLocaleString();
 
 /* ---------- audio player ---------- */
 
+// The Listen button drives ONE element at a time; `audio` is that element, so
+// it is also the "we are listening" flag.
 let audio = null;
+// Cleanup handles for the Media Source path (see startMse): the fetch to
+// abort, the pruning timer, the object URL to revoke.
+let mse = null;
+
+// Keep the buffer this far ahead of the play head, and this much behind it.
+// The stream arrives in real time with the server's own 3 s cushion, so the
+// first only bites when the element stalls: without it a stalled player would
+// pull minutes into memory. 6 s keeps a few seconds of slack against network
+// jitter while leaving the listener close to live (measured: 9.5 s behind live
+// with 12 s, ~5 s with 6 s).
+const AHEAD_S = 6;
+const BEHIND_S = 30;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// The MediaSource mime this browser accepts for raw MP3 frames, or '' when it
+// has none (then the element fetches the stream itself, the old way).
+function mp3Mime() {
+  if (!window.MediaSource) return '';
+  for (const mime of ['audio/mpeg; codecs="mp3"', 'audio/mpeg']) {
+    if (MediaSource.isTypeSupported(mime)) return mime;
+  }
+  return '';
+}
+
+function bufferedAhead(el) {
+  const b = el.buffered;
+  return b.length ? b.end(b.length - 1) - el.currentTime : 0;
+}
+
+// Append one chunk; resolves once the SourceBuffer has taken it.
+function appendChunk(sb, data) {
+  return new Promise((resolve, reject) => {
+    const off = () => {
+      sb.removeEventListener('updateend', done);
+      sb.removeEventListener('error', fail);
+    };
+    const done = () => { off(); resolve(); };
+    const fail = () => { off(); reject(new Error('media buffer rejected the stream')); };
+    sb.addEventListener('updateend', done);
+    sb.addEventListener('error', fail);
+    try { sb.appendBuffer(data); } catch (err) { off(); reject(err); }
+  });
+}
+
+function releaseMse() {
+  if (!mse) return;
+  clearInterval(mse.timer);
+  try { mse.ctrl.abort(); } catch (e) { /* already done */ }
+  if (mse.objectUrl) URL.revokeObjectURL(mse.objectUrl);
+  mse = null;
+}
+
+// Play the stream through Media Source Extensions: a SourceBuffer we feed from
+// one fetch, instead of a URL the element's own loader reads.
+//
+// Why this exists: /stream.mp3 is open ended (no Content-Length), and Chrome
+// and Edge 159+ refuse to initialise the demuxer for such an MP3 until ~1 MiB
+// has arrived — 45-60 s at 128 kbps. Until then `play()` stays pending: the
+// button never says Stop and the listener hears nothing for a minute even
+// though the bytes are flowing (upstream Chromium regression, Edge
+// 159.0.4402.72+ / Chrome 161 — WebView2Feedback #5858, crbug 599011115; the
+// same reports name MSE as the workaround, where playback starts in ~0.3 s).
+async function startMse(el, url, mime) {
+  const ctrl = new AbortController();
+  const source = new MediaSource();
+  const objectUrl = URL.createObjectURL(source);
+  mse = { ctrl, objectUrl, timer: null };
+  el.src = objectUrl;
+  await new Promise((resolve, reject) => {
+    source.addEventListener('sourceopen', resolve, { once: true });
+    ctrl.signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+  });
+  const sb = source.addSourceBuffer(mime);
+  // Drop what has been played so a station running for days does not keep its
+  // whole history in memory. `remove` cannot overlap `appendBuffer`, so a tick
+  // that lands mid-append is skipped.
+  mse.timer = setInterval(() => {
+    if (sb.updating || !sb.buffered.length) return;
+    const cut = el.currentTime - BEHIND_S;
+    if (cut > 5 && sb.buffered.start(0) < cut) {
+      try { sb.remove(0, cut); } catch (e) { /* next tick */ }
+    }
+  }, 10000);
+
+  const resp = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
+  if (!resp.ok || !resp.body) throw new Error(`the stream answered ${resp.status}`);
+  const reader = resp.body.getReader();
+  (async () => {
+    try {
+      while (!ctrl.signal.aborted) {
+        // Backpressure is the play head: while the element stalls the buffer
+        // fills to AHEAD_S and the fetch waits, so nothing piles up and the
+        // play head can never end up minutes behind live.
+        if (bufferedAhead(el) > AHEAD_S) { await sleep(250); continue; }
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.length) await appendChunk(sb, value);
+      }
+    } catch (err) {
+      if (!ctrl.signal.aborted && audio === el) stopListening();
+    }
+  })();
+}
 
 // Put the Listen button back to its idle state. Called when playback stops by
 // itself (the stream dropped) — otherwise the button kept saying "⏹ Stop" while
 // nothing was playing.
 function stopListening() {
+  releaseMse();
   if (audio) {
     try { audio.pause(); audio.src = ''; audio.load(); } catch (e) { /* already gone */ }
     audio = null;
@@ -146,15 +253,29 @@ function toggleListen() {
     stopListening();
     return;
   }
-  // Cache-bust so the browser opens a fresh live connection every time.
-  const el = new Audio(`/stream.mp3?t=${Date.now()}`);
+  const el = new Audio();
   audio = el;
   el.volume = $('volume').value / 100;
   el.onerror = () => { if (audio === el) stopListening(); };
-  el.play().then(() => {
-    if (audio !== el) return;        // stopped while it was still connecting
-    state.playing = true;
-    $('listen').textContent = '⏹ Stop';
+  // Cache-bust so the browser opens a fresh live connection every time.
+  const url = `/stream.mp3?t=${Date.now()}`;
+  const mime = mp3Mime();
+  const connect = mime
+    ? startMse(el, url, mime).catch(() => {
+        if (audio !== el) return;
+        // This browser would not take the MediaSource feed (or the stream broke
+        // before the first frame): let the element fetch it itself instead.
+        releaseMse();
+        el.src = url;
+      })
+    : Promise.resolve().then(() => { el.src = url; });
+  connect.then(() => {
+    if (audio !== el) return null;    // stopped while it was still connecting
+    return el.play().then(() => {
+      if (audio !== el) return;
+      state.playing = true;
+      $('listen').textContent = '⏹ Stop';
+    });
   }).catch((err) => {
     if (audio !== el) return;
     stopListening();

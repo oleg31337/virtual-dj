@@ -399,6 +399,15 @@ Port `8008` is the default Icecast port (change `ICECAST_PORT` in `.env`), and
 `virtualdj` is the default mount (change `ICECAST_MOUNT`). The browser player
 uses the app's own `/stream.mp3`; only external players need the Icecast mount.
 
+In the browser the page feeds that stream to the audio element through **Media
+Source Extensions** (`fetch` + `SourceBuffer`), and only falls back to a plain
+`<audio src="/stream.mp3">` where MP3 in MSE is unavailable. That is not
+decoration: Chrome/Edge 159+ (Edge 159.0.4402.72+, Chrome 161 — upstream
+regression, crbug 599011115) will not start an *open-ended* MP3 in a media
+element until ~1 MiB has arrived, which is 45-60 s of silence at 128 kbps on a
+live stream, with the play button stuck on "Listen". The MSE path starts in
+about a second in every browser.
+
 The **Streaming** card in the web UI carries a *Stream through Icecast* checkbox:
 it writes `icecast.enabled` and **Apply stream settings** brings the relay up (or
 down) without touching `.env`; the same button saves the listener-presence and
