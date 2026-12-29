@@ -411,12 +411,33 @@ class Broadcaster:
 
     def add_listener(self, audience: bool = True) -> Listener:
         """Register a client. ``audience=False`` for the app's own relay."""
+        # The burst is measured in BYTES of audio, not in history entries.
+        # Entries are CHUNK-sized while a song plays (0.13 s at 128 kbps), but
+        # the keep-alive and the idle tone append a whole second as ONE entry —
+        # so counting entries handed a listener that connected to a paused (or
+        # just-started) station a couple of dozen seconds of silence, which its
+        # player then had to play out before the music it asked for arrived.
+        # Measured on a paused station at 128 kbps: 26.6 s received where
+        # BURST_SECONDS (3 s) was intended, and it grows with the bitrate
+        # (46 s at 256 kbps). The last entry may overshoot by up to one entry.
+        budget = int(BURST_SECONDS * self._bytes_per_second())
         with self._lock:
             self._listener_seq += 1
             listener = Listener(self._listener_seq, audience=audience)
-            burst_chunks = max(1, int(BURST_SECONDS * self._bytes_per_second()
-                                      / CHUNK))
-            for item in list(self._history)[-burst_chunks:]:
+            # Nothing is on the air (paused for want of listeners, or idle with
+            # nothing playable): the history is silence, so priming the buffer
+            # with it would only make this listener wait through it. The
+            # keep-alive feeds the connection a second at a time meanwhile.
+            kind = (self._now_playing or {}).get("kind")
+            priming = not self._paused.is_set() and kind in ("track", "dj")
+            burst: list[bytes] = []
+            total = 0
+            for item in (reversed(self._history) if priming else ()):
+                if total >= budget:
+                    break
+                burst.append(item)
+                total += len(item)
+            for item in reversed(burst):
                 listener.put(item)
             self._listeners[listener.id] = listener
         self._notify_change()

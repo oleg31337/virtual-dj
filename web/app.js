@@ -136,18 +136,27 @@ function stopListening() {
 }
 
 function toggleListen() {
-  if (state.playing) {
+  // `audio` is the slot: set the instant a connection is claimed, NOT when
+  // play() resolves. play() only settles once the element has buffered audio,
+  // which is later than the click — and every click in that window used to
+  // create a SECOND element, overwrite the reference to the first, and leave it
+  // playing: several copies of the same stream at once (loud), with Stop only
+  // able to silence the newest one.
+  if (audio) {
     stopListening();
     return;
   }
   // Cache-bust so the browser opens a fresh live connection every time.
-  audio = new Audio(`/stream.mp3?t=${Date.now()}`);
-  audio.volume = $('volume').value / 100;
-  audio.onerror = () => { stopListening(); };
-  audio.play().then(() => {
+  const el = new Audio(`/stream.mp3?t=${Date.now()}`);
+  audio = el;
+  el.volume = $('volume').value / 100;
+  el.onerror = () => { if (audio === el) stopListening(); };
+  el.play().then(() => {
+    if (audio !== el) return;        // stopped while it was still connecting
     state.playing = true;
     $('listen').textContent = '⏹ Stop';
   }).catch((err) => {
+    if (audio !== el) return;
     stopListening();
     toast(`Could not start playback: ${err.message}`, 'err');
   });

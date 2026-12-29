@@ -34,6 +34,77 @@ def test_broadcast_reaches_every_listener():
     assert c.queue.get_nowait() == b"hello"
 
 
+def _primed_seconds(b):
+    """How many seconds of audio the next listener is handed at connect."""
+    listener = b.add_listener()
+    primed = 0
+    while True:
+        try:
+            item = listener.queue.get_nowait()
+        except queue.Empty:
+            break
+        primed += len(item or b"")
+    b.remove_listener(listener)
+    return primed / b._bytes_per_second()
+
+
+def test_listener_burst_is_seconds_of_audio_while_a_song_plays():
+    """A new listener gets BURST_SECONDS of the song, not the whole history."""
+    b = Broadcaster()
+    bps = b._bytes_per_second()
+    b._now_playing = {"kind": "track", "track": {"id": 1}}
+    chunk = max(1, int(bps * 0.13))            # a CHUNK-sized entry, as songs send
+    for _ in range(200):                        # ~26 s of a playing song
+        b._broadcast(b"\x00" * chunk)
+
+    seconds = _primed_seconds(b)
+    assert seconds >= 2.0, f"only {seconds:.1f}s primed — the player starts starved"
+    assert seconds <= stream_mod.BURST_SECONDS + 0.5, (
+        f"{seconds:.1f}s of audio at connect instead of "
+        f"~{stream_mod.BURST_SECONDS:.0f}s — the player plays all of it before "
+        "the music it asked for arrives")
+
+
+def test_listener_burst_is_capped_when_history_is_whole_seconds():
+    """The keep-alive and the idle tone append a WHOLE SECOND as one entry.
+
+    Counting history ENTRIES (as this used to) then handed a listener ~23 s of
+    audio where 3 s was intended — measured live at 128 kbps against a paused
+    station: 26.6 s of silence — and every second of it had to be played out
+    before the music started. The burst is a budget in bytes of audio.
+    """
+    b = Broadcaster()
+    bps = b._bytes_per_second()
+    b._now_playing = {"kind": "track", "track": {"id": 1}}
+    for _ in range(60):                         # a minute of whole-second entries
+        b._broadcast(b"\x00" * int(bps))
+
+    seconds = _primed_seconds(b)
+    # One entry may overshoot the budget (it cannot be cut mid-frame).
+    assert seconds <= stream_mod.BURST_SECONDS + 1.0, (
+        f"{seconds:.1f}s of audio at connect instead of ~"
+        f"{stream_mod.BURST_SECONDS:.0f}s")
+    assert seconds >= 1.0, "nothing primed — the client starts with an empty buffer"
+
+
+def test_paused_station_primes_nothing():
+    """With nothing on the air the history is silence: sending it makes the
+    listener sit through it before the music it just asked for arrives."""
+    b = Broadcaster()
+    bps = b._bytes_per_second()
+    b._now_playing = {"kind": "track", "track": {"id": 1}}
+    for _ in range(20):
+        b._broadcast(b"\x00" * int(bps))
+    b.pause()
+
+    assert _primed_seconds(b) == 0.0
+
+    b.resume()                                  # ... and back on the air
+    for _ in range(20):
+        b._broadcast(b"\x00" * max(1, int(bps * 0.13)))
+    assert _primed_seconds(b) >= 2.0, "a playing station primes its listeners again"
+
+
 def test_slow_listener_is_drained_not_blocking():
     """A stalled client must never freeze the transmitter for everyone else."""
     listener = Listener(1)
