@@ -31,7 +31,7 @@ def isolated_data(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DB_PATH", data_dir / "test.sqlite3")
     monkeypatch.setattr(config, "_CACHE", None, raising=False)
 
-    db.close()
+    db.close_all()
     config.ensure_dirs()
     db.init_db()
     # Loudness analysis starts automatically after a scan in production, but
@@ -42,8 +42,12 @@ def isolated_data(tmp_path, monkeypatch):
     # DEFAULTS and expect it to be read on first load.
     monkeypatch.setitem(config.DEFAULTS.setdefault("loudness", {}),
                         "autostart", False)
+    # /api/health memoises its probe results for a few seconds; a stale body from
+    # the previous test would answer this one.
+    from app import server as _server
+    monkeypatch.setattr(_server, "_health_cache", {"at": 0.0, "body": None})
     yield data_dir
-    db.close()
+    db.close_all()
 
 
 @pytest.fixture(autouse=True)

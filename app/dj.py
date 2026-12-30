@@ -775,7 +775,10 @@ def synthesize(text: str, voice: str | None = None,
              "-i", str(wav_path), "-af", ",".join(filters),
              "-ar", str(config.get("stream.sample_rate", 44100)),
              "-ac", str(config.get("stream.channels", 2)),
-             "-b:a", f"{int(config.get('stream.bitrate_kbps', 128))}k",
+             # config.number, not int(config.get(...)): a junk bitrate (a
+             # hand-edited "128k") raised ValueError here AFTER the LLM call and
+             # the TTS render, failing every break while re-asking the model.
+             "-b:a", f"{int(config.number('stream.bitrate_kbps', 128, 8, 320))}k",
              "-write_xing", "0", "-id3v2_version", "0",
              str(tmp_mp3)],
             capture_output=True, timeout=180, check=False,

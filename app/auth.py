@@ -53,6 +53,9 @@ PUBLIC_PATHS = frozenset({
 # but an exposed port gets scanned constantly and every 401 is a cheap guess.
 _FAIL_WINDOW_S = 60.0
 _FAIL_MAX = 20
+# The wider budget for the connecting peer itself (see _client_keys): a shared
+# reverse proxy must not lock everyone out after one attacker's 20 guesses.
+_PEER_FAIL_MAX = 100
 _throttle_lock = threading.Lock()
 _failures: dict[str, deque[float]] = {}
 
@@ -70,22 +73,30 @@ def enabled() -> bool:
     return bool(password())
 
 
-def _client_key(request: "Request") -> str:
-    """Bucket key for the failure throttler.
+def _client_keys(request: "Request") -> tuple[str, str]:
+    """The two throttle buckets for a request: per peer, and per forwarded hop.
 
-    Behind a reverse proxy every request arrives from the proxy, so a single
-    attacker would otherwise lock out everybody. The forwarded first hop is used
-    when present; spoofing it only lets an attacker dodge the throttle, which is
-    why this is friction and not access control (the password is).
+    ``X-Forwarded-For`` is attacker-supplied, so keying ONLY on it let an
+    attacker dodge the throttle by rotating the header — the one thing the
+    throttle exists for. Keying only on the peer would let anyone behind the
+    same reverse proxy lock the owner out. So both are checked: the hop gets the
+    tight budget (_FAIL_MAX) and the peer connection a wider one.
     """
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip() or "?"
     client = getattr(request, "client", None)
-    return getattr(client, "host", None) or "?"
+    peer = getattr(client, "host", None) or "?"
+    forwarded = request.headers.get("x-forwarded-for", "")
+    hop = forwarded.split(",")[0].strip() if forwarded else ""
+    return (peer, f"{peer}|{hop}" if hop else peer)
 
 
-def _too_many_failures(key: str) -> bool:
+def ws_key(ws) -> tuple[str, str]:
+    """Throttle buckets for a WebSocket handshake (same policy as HTTP)."""
+    client = getattr(ws, "client", None)
+    peer = getattr(client, "host", None) or "?"
+    return (peer, peer)
+
+
+def _too_many_failures(key: str, limit: int = _FAIL_MAX) -> bool:
     now = time.monotonic()
     with _throttle_lock:
         bucket = _failures.get(key)
@@ -96,7 +107,7 @@ def _too_many_failures(key: str) -> bool:
         if not bucket:
             _failures.pop(key, None)
             return False
-        return len(bucket) >= _FAIL_MAX
+        return len(bucket) >= limit
 
 
 def _note_failure(key: str) -> None:
@@ -119,7 +130,11 @@ def reset_throttle() -> None:
 
 def _password_matches(candidate: str) -> bool:
     # Constant-time: a plain == leaks the shared prefix length over the network.
-    return secrets.compare_digest(candidate, password())
+    # Compared as BYTES: compare_digest raises TypeError on a non-ASCII str, so
+    # one non-ASCII guess used to be a 500 (and skipped the failure counter), and
+    # a non-ASCII password locked the whole control surface out.
+    return secrets.compare_digest(candidate.encode("utf-8"),
+                                  password().encode("utf-8"))
 
 
 def _basic_candidate(header: str) -> str | None:
@@ -173,8 +188,9 @@ async def enforce(request: "Request", call_next):
     if not enabled() or is_public(request.url.path):
         return await call_next(request)
 
-    key = _client_key(request)
-    if _too_many_failures(key):
+    keys = _client_keys(request)
+    if any(_too_many_failures(key, limit) for key, limit in
+           zip(keys, (_FAIL_MAX, _PEER_FAIL_MAX))):
         from fastapi.responses import JSONResponse
 
         return JSONResponse(
@@ -186,7 +202,8 @@ async def enforce(request: "Request", call_next):
     if authorized(request):
         return await call_next(request)
 
-    _note_failure(key)
+    for key in set(keys):
+        _note_failure(key)
     log.warning("rejected unauthenticated %s %s from %s",
-                request.method, request.url.path, key)
+                request.method, request.url.path, keys[1])
     return _unauthorized()

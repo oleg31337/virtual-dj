@@ -35,7 +35,7 @@ def library_of(tmp_path, monkeypatch):
         conn.commit()
         return n
     yield build
-    db.close()
+    db.close_all()
 
 
 def set_playback(monkeypatch, **over):

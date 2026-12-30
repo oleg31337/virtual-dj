@@ -53,12 +53,23 @@ def _push_state(state: dict[str, Any]) -> None:
         pass
 
 
+# A socket that stopped reading (suspended laptop, NAT timeout, no FIN) never
+# raises and never finishes its write: asyncio puts no timeout on a socket write.
+# A fan-out without one blocked that send forever, so EVERY later state push
+# queued another stuck task behind it. Bounded, a wedged client is simply dropped.
+_WS_SEND_TIMEOUT_S = 5.0
+
+
+async def _send_state(ws: WebSocket, payload: dict[str, Any]) -> None:
+    await asyncio.wait_for(ws.send_json(payload), timeout=_WS_SEND_TIMEOUT_S)
+
+
 async def _broadcast_ws(state: dict[str, Any]) -> None:
     payload = {"type": "state", "data": state}
     dead = []
     for ws in list(_ws_clients):
         try:
-            await ws.send_json(payload)
+            await _send_state(ws, payload)
         except Exception:
             dead.append(ws)
     for ws in dead:
@@ -106,6 +117,9 @@ async def lifespan(app: FastAPI):
         icecast_server_mod.SERVER.stop()
         BROADCASTER.stop()
         SCHEDULER.stop()
+        # Every thread's connection, not just this one's: a worker thread left
+        # holding the database open would keep the file busy after shutdown.
+        db.close_all()
 
 
 app = FastAPI(title="Virtual DJ", version="1.0.0", lifespan=lifespan)
@@ -197,21 +211,6 @@ class _RawStreamResponse(Response):
         super().__init__(media_type="audio/mpeg")
 
     async def __call__(self, scope, receive, send):
-        await send({
-            "type": "http.response.start",
-            "status": 200,
-            "headers": [
-                (b"content-type", b"audio/mpeg"),
-                (b"cache-control", b"no-cache, no-store"),
-                (b"pragma", b"no-cache"),
-                (b"icy-name", self.station.encode("latin-1", "replace")),
-                (b"icy-genre", b"Various"),
-                (b"icy-br", str(self.bitrate).encode()),
-                (b"icy-pub", b"0"),
-                (b"accept-ranges", b"none"),
-            ],
-        })
-
         # Watch the receive channel for a *real* http.disconnect message (the
         # client is gone or went away). This is the correct way to notice
         # disconnects: Starlette's alternative — polling is_disconnected() from
@@ -226,6 +225,25 @@ class _RawStreamResponse(Response):
         loop = asyncio.get_running_loop()
         watcher = asyncio.create_task(disconnect_watcher())
         try:
+            # The response head goes INSIDE the try: if the client is already
+            # gone this send raises (or the task is cancelled) and the finally
+            # must still run remove_listener -- otherwise the listener stays in
+            # the registry forever, the station never sees zero listeners (so it
+            # never pauses) and the ceiling eventually 503s everyone.
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"audio/mpeg"),
+                    (b"cache-control", b"no-cache, no-store"),
+                    (b"pragma", b"no-cache"),
+                    (b"icy-name", self.station.encode("latin-1", "replace")),
+                    (b"icy-genre", b"Various"),
+                    (b"icy-br", str(self.bitrate).encode()),
+                    (b"icy-pub", b"0"),
+                    (b"accept-ranges", b"none"),
+                ],
+            })
             # Relay buffered audio continuously in modest chunks. The
             # broadcaster's real-time pacing + cushion means data is almost
             # always available, so this loop drains it as fast as it arrives
@@ -302,13 +320,18 @@ async def stream_mp3(request: Request):
         )
 
     listener = BROADCASTER.add_listener(audience=not internal)
-    return _RawStreamResponse(
-        listener,
-        config.get("stream.station_name", "Virtual DJ"),
-        # Tolerant read: this is the icy-br header, and a junk "128k" here used
-        # to 500 every stream request (the broadcaster itself is fine).
-        int(config.number("stream.bitrate_kbps", 128, 8, 320)),
-    )
+    try:
+        return _RawStreamResponse(
+            listener,
+            config.get("stream.station_name", "Virtual DJ"),
+            # Tolerant read: this is the icy-br header, and a junk "128k" here
+            # used to 500 every stream request (the broadcaster is fine).
+            int(config.number("stream.bitrate_kbps", 128, 8, 320)),
+        )
+    except BaseException:
+        # A listener added here must never outlive a failed response setup.
+        BROADCASTER.remove_listener(listener)
+        raise
 
 
 # --- status ----------------------------------------------------------------
@@ -333,16 +356,44 @@ def api_status():
     }
 
 
+# /api/health is reachable WITHOUT credentials, and computing it runs four
+# outbound probes (Ollama, the TTS service, web search) with multi-second
+# timeouts. Uncached, an anonymous loop occupied the whole threadpool and
+# generated traffic from the owner's IP; a few seconds of memoisation is plenty
+# for a health probe and costs nothing in freshness.
+_HEALTH_TTL_S = 3.0
+_health_cache: dict[str, Any] = {"at": 0.0, "body": None}
+_health_lock = threading.Lock()
+
+
+def _strip_paths(value: Any) -> Any:
+    """Drop absolute ``path`` keys from a public payload (they reveal the box)."""
+    if isinstance(value, dict):
+        return {k: _strip_paths(v) for k, v in value.items() if k != "path"}
+    if isinstance(value, list):
+        return [_strip_paths(v) for v in value]
+    return value
+
+
 @app.get("/api/health")
 def api_health():
-    return {
+    now = time.monotonic()
+    with _health_lock:
+        cached = _health_cache["body"]
+        if cached is not None and now - _health_cache["at"] < _HEALTH_TTL_S:
+            return cached
+    body = _strip_paths({
         "llm": dj.llm_health(),
         "tts": dj.tts_health(),
         "websearch": websearch.health(),
         "ai": ai_meta.health(),
         "library": library.library_stats(),
         "broadcaster": BROADCASTER.state(),
-    }
+    })
+    with _health_lock:
+        _health_cache["at"] = time.monotonic()
+        _health_cache["body"] = body
+    return body
 
 
 @app.get("/api/programs")
@@ -462,20 +513,29 @@ async def websocket_endpoint(ws: WebSocket):
     # Without this, the live state (now playing, queue, library counts) would
     # stay readable even with a password configured.
     if auth.enabled():
+        keys = auth.ws_key(ws)
+        if any(auth._too_many_failures(key, limit) for key, limit in
+               zip(keys, (auth._FAIL_MAX, auth._PEER_FAIL_MAX))):
+            await ws.close(code=1008)  # policy violation
+            return
         header_ok = auth.authorize_header(ws.headers.get("authorization"))
         token = ws.query_params.get("token", "")
         if not (header_ok or (token and auth.authorize_header(f"Bearer {token}"))):
+            # The handshake used to be an UNTHROTTLED password oracle: only the
+            # HTTP middleware counted failures.
+            for key in set(keys):
+                auth._note_failure(key)
             await ws.close(code=1008)  # policy violation
             return
     await ws.accept()
     _ws_clients.add(ws)
     try:
-        await ws.send_json({"type": "state", "data": BROADCASTER.state()})
+        await _send_state(ws, {"type": "state", "data": BROADCASTER.state()})
         while True:
             try:
                 await asyncio.wait_for(ws.receive_text(), timeout=5.0)
             except asyncio.TimeoutError:
-                await ws.send_json({"type": "state", "data": BROADCASTER.state()})
+                await _send_state(ws, {"type": "state", "data": BROADCASTER.state()})
     except WebSocketDisconnect:
         pass
     except Exception as exc:  # noqa: BLE001 - never let one socket kill the app
@@ -497,9 +557,34 @@ class ScanRequest(BaseModel):
 # Directories a scan must never walk: a scan REMOVES rows for files that are no
 # longer under the root it scanned, so a stray "/" or a pseudo-filesystem would
 # rescope (and empty) the library in one request.
-_BLOCKED_SCAN_ROOTS = frozenset({
-    "/", "/proc", "/sys", "/dev", "/run", "/etc", "/boot", "/root", "/usr",
-})
+# Directories the app refuses to index. Whole trees, matched by CONTAINMENT:
+# an exact-match list was a hole — "/root" was refused while "/root/.ssh",
+# "/etc/ssl" and "/home/oleg/.hermes" all passed, so a scan could index private
+# files from anywhere on the box and put them on the public stream.
+_BLOCKED_SCAN_TREES = (
+    "/proc", "/sys", "/dev", "/run", "/etc", "/boot", "/root", "/usr", "/bin",
+    "/sbin", "/lib", "/lib32", "/lib64", "/var/lib", "/var/cache", "/var/log",
+    "/snap", "/lost+found",
+)
+# Top-level containers themselves: pick a folder inside them instead.
+_BLOCKED_SCAN_BARE = ("/", "/home", "/var", "/tmp", "/opt", "/srv", "/mnt", "/media")
+
+
+def _scan_dir_blocked(resolved: Path) -> str | None:
+    """Why ``resolved`` must not be scanned, or None when it may be."""
+    text = str(resolved)
+    if text in _BLOCKED_SCAN_BARE:
+        return "that is a system path"
+    for tree in _BLOCKED_SCAN_TREES:
+        if resolved == Path(tree) or resolved.is_relative_to(tree):
+            return "that is a system path"
+    try:
+        home = Path.home().resolve()
+    except RuntimeError:
+        home = None
+    if home is not None and resolved == home:
+        return "pick the music folder inside the home directory"
+    return None
 
 
 def _require_scan_dir(path: str) -> str:
@@ -514,17 +599,23 @@ def _require_scan_dir(path: str) -> str:
         raise HTTPException(400, f"music folder {raw!r} is not reachable: {exc}") from exc
     if not resolved.is_dir():
         raise HTTPException(400, f"music folder {raw!r} is not a directory")
-    if str(resolved) in _BLOCKED_SCAN_ROOTS:
-        raise HTTPException(400, f"refusing to scan {resolved}: that is a system path")
+    why = _scan_dir_blocked(resolved)
+    if why:
+        raise HTTPException(400, f"refusing to scan {resolved}: {why}")
     return str(resolved)
 
 
 @app.post("/api/library/scan")
-def api_scan(req: ScanRequest):
-    if req.music_dir:
-        _require_scan_dir(req.music_dir)
-        config.save_config({"music_dir": req.music_dir})
-    return library.scan_in_background(req.music_dir, req.full, req.use_web)
+def api_scan(req: ScanRequest | None = None):
+    """Start a scan. The body is optional (``curl -X POST .../scan`` works);
+    ``music_dir`` re-points the library and ``full`` re-identifies every file."""
+    music_dir = req.music_dir if req else None
+    if music_dir:
+        _require_scan_dir(music_dir)
+        config.save_config({"music_dir": music_dir})
+    return library.scan_in_background(music_dir,
+                                      req.full if req else False,
+                                      req.use_web if req else False)
 
 
 @app.get("/api/library/scan")
@@ -718,26 +809,51 @@ def api_get_config():
     return config.redacted()
 
 
-@app.put("/api/config")
-async def api_put_config(request: Request):
-    patch = await request.json()
-    if not isinstance(patch, dict):
-        raise HTTPException(400, "config patch must be an object")
-    # The UI round-trips what GET /api/config returned, masked secrets included;
-    # writing "***" back over a real password would break the relay.
-    patch = config.strip_redacted(patch)
-    # A base_url is fetched by the server (LLM card), so validate its shape on the
-    # way in as well as on the way out — a stored `file://` URL is never OK.
-    base_url = (patch.get("llm") or {}).get("base_url")
-    if isinstance(base_url, str) and base_url.strip():
+def _validate_config_patch(patch: dict) -> None:
+    """Reject a config patch the app would act on unsafely.
+
+    Shared by PUT /api/config and POST /api/presets/{name}/apply: a preset is
+    user data that goes straight into save_config(), so without the same gate a
+    preset could reintroduce anything the API refuses (a file:// LLM URL, an
+    attacker Icecast host, unknown keys).
+    """
+    # Every base_url is fetched by the server (LLM card, TTS client), so its
+    # shape is checked on the way in as well as on the way out.
+    for section in ("llm", "tts"):
+        node = patch.get(section)
+        url = node.get("base_url") if isinstance(node, dict) else None
+        if isinstance(url, str) and url.strip():
+            try:
+                netguard.check_outbound_url(url)
+            except netguard.UnsafeURLError as exc:
+                raise HTTPException(422, f"{section}.base_url rejected: {exc}") from exc
+    raw_ice = patch.get("icecast")
+    ice: dict = raw_ice if isinstance(raw_ice, dict) else {}
+    if "host" in ice:
+        # The pusher puts this host into an icecast:// URL together with the
+        # source password, so it must be a bare host — a "/" or "@" or a scheme
+        # would send the credentials somewhere else.
+        host = str(ice.get("host") or "").strip()
+        if not host or "://" in host or any(c in host for c in "/@ \t\n"):
+            raise HTTPException(422, "icecast.host must be a bare hostname or IP")
+        # A colon would smuggle a second port (evil.example:80:8008 -> urlsplit
+        # raises); only a bracketed IPv6 literal may contain one.
+        if ":" in host and not (host.startswith("[") and host.endswith("]")):
+            raise HTTPException(422, "icecast.host must be a bare hostname or IP")
+        port = ice.get("port", config.get("icecast.port", 8008))
         try:
-            netguard.check_outbound_url(base_url)
+            port_i = int(port)
+        except (TypeError, ValueError):
+            raise HTTPException(422, "icecast.port must be an integer") from None
+        if not 1 <= port_i <= 65535:
+            raise HTTPException(422, "icecast.port out of range")
+        try:
+            netguard.check_outbound_url(f"http://{host}:{port_i}/")
         except netguard.UnsafeURLError as exc:
-            raise HTTPException(422, f"llm.base_url rejected: {exc}") from exc
+            raise HTTPException(422, f"icecast.host rejected: {exc}") from exc
     # A junk scheme would be rendered into the external URL the user copies into
     # a player; accept only the three meaningful values.
-    scheme = (patch.get("icecast") or {}).get("public_scheme")
-    if scheme not in (None, "", "http", "https"):
+    if ice.get("public_scheme") not in (None, "", "http", "https"):
         raise HTTPException(422, "icecast.public_scheme must be '', 'http' or 'https'")
     unknown = config.unknown_paths(patch)
     if unknown:
@@ -749,6 +865,17 @@ async def api_put_config(request: Request):
             "unknown": unknown,
             "hint": "check the spelling against GET /api/config",
         })
+
+
+@app.put("/api/config")
+async def api_put_config(request: Request):
+    patch = await request.json()
+    if not isinstance(patch, dict):
+        raise HTTPException(400, "config patch must be an object")
+    # The UI round-trips what GET /api/config returned, masked secrets included;
+    # writing "***" back over a real password would break the relay.
+    patch = config.strip_redacted(patch)
+    _validate_config_patch(patch)
     updated = config.save_config(patch)
     # A gain is a function of the measurement AND four settings (target,
     # ceiling, max boost, min gain). Re-derive the stored gains when any of them
@@ -775,7 +902,9 @@ async def api_put_config(request: Request):
         if prog_patch is not None:
             SCHEDULER.clear()
         SCHEDULER.ensure_filled(10)
-    return updated
+    # Redacted like GET /api/config: save_config returns the whole merged config,
+    # passwords included, and this response used to hand them out in clear.
+    return config.redacted(updated)
 
 
 class LLMModelsRequest(BaseModel):
@@ -1004,18 +1133,17 @@ def api_apply_preset(name: str):
     payload = db.get_preset(name)
     if payload is None:
         raise HTTPException(404, "preset not found")
-    # A preset is user data stored earlier; PUT /api/config is strict about key
-    # names, so applying a preset must be too — otherwise an old preset (or one
-    # posted straight to /api/presets) reintroduces keys nothing reads, including
-    # privileged ones, and the UI showed them as applied.
-    unknown = config.unknown_paths(payload if isinstance(payload, dict) else {})
-    if unknown:
-        raise HTTPException(422, f"preset {name!r} carries unknown key(s): "
-                                 + ", ".join(unknown))
+    # A preset is user data stored earlier; it goes through the SAME gate as
+    # PUT /api/config — otherwise an old preset (or one posted straight to
+    # /api/presets) reintroduces keys nothing reads, or an LLM/Icecast host the
+    # API itself refuses.
+    # Let the HTTPException through unchanged: its detail (unknown keys, a
+    # rejected URL) is the answer the caller needs.
+    _validate_config_patch(payload if isinstance(payload, dict) else {})
     updated = config.save_config(payload)
     SCHEDULER.clear()
     SCHEDULER.ensure_filled(10)
-    return {"ok": True, "config": updated}
+    return {"ok": True, "config": config.redacted(updated)}
 
 
 @app.delete("/api/presets/{name}")

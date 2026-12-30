@@ -32,6 +32,7 @@ const state = {
   programData: null,
   tracks: [],
   playing: false,
+  paused: false,
 };
 
 // Handles of the two self-recursive pollers. They exist so a poller is started
@@ -154,19 +155,34 @@ function bufferedAhead(el) {
   return b.length ? b.end(b.length - 1) - el.currentTime : 0;
 }
 
-// Append one chunk; resolves once the SourceBuffer has taken it.
-function appendChunk(sb, data) {
-  return new Promise((resolve, reject) => {
+// One operation at a time on a SourceBuffer. `appendBuffer` and `remove` may
+// not overlap: calling appendBuffer while the buffer is updating throws
+// InvalidStateError, which used to reject the feed loop and silently kill
+// playback (the button just flipped back to Listen) as soon as the pruning
+// timer fired near an append. Serialising both through one promise chain makes
+// that impossible, whichever fires first.
+function sbQueue(sb) {
+  let chain = Promise.resolve();
+  const run = (fn) => {
+    const next = chain.then(fn);
+    chain = next.then(() => {}, () => {});  // a failed op must not break the chain
+    return next;
+  };
+  const op = (start, failMessage) => run(() => new Promise((resolve, reject) => {
     const off = () => {
       sb.removeEventListener('updateend', done);
       sb.removeEventListener('error', fail);
     };
     const done = () => { off(); resolve(); };
-    const fail = () => { off(); reject(new Error('media buffer rejected the stream')); };
+    const fail = () => { off(); reject(new Error(failMessage)); };
     sb.addEventListener('updateend', done);
     sb.addEventListener('error', fail);
-    try { sb.appendBuffer(data); } catch (err) { off(); reject(err); }
-  });
+    try { start(); } catch (err) { off(); reject(err); }
+  }));
+  return {
+    append: (data) => op(() => sb.appendBuffer(data), 'media buffer rejected the stream'),
+    prune: (from, to) => op(() => sb.remove(from, to), 'media buffer rejected the prune'),
+  };
 }
 
 function releaseMse() {
@@ -194,19 +210,26 @@ async function startMse(el, url, mime) {
   mse = { ctrl, objectUrl, timer: null };
   el.src = objectUrl;
   await new Promise((resolve, reject) => {
-    source.addEventListener('sourceopen', resolve, { once: true });
-    ctrl.signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+    // Bounded: if sourceopen never fires the promise used to hang forever, so
+    // play() was never called and the click looked like a complete no-op.
+    const timer = setTimeout(
+      () => reject(new Error('the media source never opened')), 4000);
+    source.addEventListener('sourceopen', () => { clearTimeout(timer); resolve(); },
+      { once: true });
+    ctrl.signal.addEventListener('abort', () => {
+      clearTimeout(timer);
+      reject(new Error('stopped'));
+    }, { once: true });
   });
   const sb = source.addSourceBuffer(mime);
+  const ops = sbQueue(sb);
   // Drop what has been played so a station running for days does not keep its
-  // whole history in memory. `remove` cannot overlap `appendBuffer`, so a tick
-  // that lands mid-append is skipped.
+  // whole history in memory. The prune goes through the same queue as the
+  // appends, so it can never collide with one.
   mse.timer = setInterval(() => {
-    if (sb.updating || !sb.buffered.length) return;
+    if (ctrl.signal.aborted || !sb.buffered.length) return;
     const cut = el.currentTime - BEHIND_S;
-    if (cut > 5 && sb.buffered.start(0) < cut) {
-      try { sb.remove(0, cut); } catch (e) { /* next tick */ }
-    }
+    if (cut > 5 && sb.buffered.start(0) < cut) ops.prune(0, cut).catch(() => {});
   }, 10000);
 
   const resp = await fetch(url, { signal: ctrl.signal, cache: 'no-store' });
@@ -221,10 +244,18 @@ async function startMse(el, url, mime) {
         if (bufferedAhead(el) > AHEAD_S) { await sleep(250); continue; }
         const { value, done } = await reader.read();
         if (done) break;
-        if (value && value.length) await appendChunk(sb, value);
+        if (value && value.length) await ops.append(value);
       }
     } catch (err) {
-      if (!ctrl.signal.aborted && audio === el) stopListening();
+      // Falls through to the stop below with the same effect.
+    }
+    // The stream ended on its own (server restart, a proxy timing the long
+    // response out) or the buffer failed. Either way the element is done: put
+    // the button back and release the fetch, the timer and the object URL — a
+    // plain `break` left it on "⏹ Stop" with everything still alive.
+    if (audio === el && !ctrl.signal.aborted) {
+      stopListening();
+      toast('The stream ended — press Listen to reconnect', 'info');
     }
   })();
 }
@@ -368,6 +399,8 @@ function renderState(s) {
   $('np-time').textContent = dur > 0
     ? `${fmtTime(el)} / ${fmtTime(dur)}${s.paused ? ' · paused' : ''}`
     : fmtTime(el);
+  // Tracked so the Pause/Resume button acts on SERVER state (see its handler).
+  state.paused = !!s.paused;
   $('pauseresume').textContent = s.paused ? '▶ Resume broadcast' : '⏸ Pause broadcast';
   // External-player URL (Winamp / VLC / Sonos): point at the Icecast mount
   // when delivery is enabled, otherwise the app's own stream endpoint.
@@ -484,27 +517,50 @@ function connectWS() {
       console.warn('ignoring a malformed websocket frame:', e);
       return;
     }
-    if (msg.type === 'state') { renderState(msg.data); loadQueue(); }
+    if (msg.type === 'state') {
+      wsRetryMs = 1000;   // a good frame means the socket is healthy again
+      renderState(msg.data);
+      loadQueue();
+    }
   };
-  ws.onclose = () => setTimeout(connectWS, 3000);
+  // Backoff, capped: a flat 3 s retry hammered /ws forever when the handshake
+  // is refused (e.g. a stale password — the server closes 1008), with nothing
+  // on screen to say the live updates had stopped.
+  ws.onclose = () => {
+    wsRetryMs = Math.min(Math.max(wsRetryMs * 2, 2000), 30000);
+    setTimeout(connectWS, wsRetryMs);
+  };
+  ws.onerror = () => { /* onclose follows; nothing to add */ };
 }
+
+let wsRetryMs = 1000;
 
 /* ---------- library ---------- */
 
+let tracksSeq = 0;
+
 async function loadTracks(search) {
+  // Monotonic request id: two quick searches (or Enter + click) could resolve
+  // out of order and leave the list showing the older query's results while the
+  // box showed the newer term.
+  const seq = ++tracksSeq;
   const q = new URLSearchParams({ limit: '300' });
   if (search) q.set('search', search);
   if (state.activeGenres.size) q.set('genre', [...state.activeGenres].join(','));
   if (state.activeDecades.size) q.set('decades', [...state.activeDecades].join(','));
   const box = $('tracks');
+  let rows;
   try {
-    state.tracks = await api(`/api/library/tracks?${q}`);
+    rows = await api(`/api/library/tracks?${q}`);
   } catch (e) {
+    if (seq !== tracksSeq) return;   // a newer query owns the list now
     // Say it in the list instead of leaving the previous results looking like
     // the answer to the current search/filter.
     box.innerHTML = `<div class="meta warn">could not load tracks: ${esc(e.message)}</div>`;
     return;
   }
+  if (seq !== tracksSeq) return;
+  state.tracks = rows;
   box.innerHTML = '';
   for (const tr of state.tracks) {
     const div = document.createElement('div');
@@ -645,17 +701,29 @@ async function loadPresets() {
   for (const p of presets) {
     const div = document.createElement('div');
     div.className = 'item';
-    div.innerHTML = `<div class="t">${esc(p.name)}</div><div class="x">apply ✕</div>`;
-    div.querySelector('.t').onclick = async () => {
-      await api(`/api/presets/${encodeURIComponent(p.name)}/apply`, { method: 'POST' });
-      await loadConfig(); loadQueue();
+    // Two separate targets on purpose: the row used to read "apply ✕" inside
+    // ONE clickable div whose handler deleted whenever its text contained ✕ —
+    // which is always, so the word "apply" deleted the preset.
+    div.innerHTML = `<div class="t">${esc(p.name)}</div>`
+      + `<div class="x"><span class="act" data-act="apply" title="Apply this preset">apply</span>`
+      + `<span class="act" data-act="del" title="Delete this preset">✕</span></div>`;
+    const apply = async () => {
+      // act() reports the failure: outside it a 404 (preset deleted in another
+      // tab) or a rejected payload was an unhandled rejection with no feedback.
+      const ok = await act('Apply preset', () => api(
+        `/api/presets/${encodeURIComponent(p.name)}/apply`, { method: 'POST' }),
+      `Preset "${p.name}" applied`);
+      if (ok === null) return;
+      await refreshConfig(); loadQueue();
     };
-    div.querySelector('.x').onclick = async (e) => {
+    div.querySelector('.t').onclick = apply;
+    div.querySelector('[data-act="apply"]').onclick = apply;
+    div.querySelector('[data-act="del"]').onclick = async (e) => {
       e.stopPropagation();
-      if (e.target.textContent.includes('✕')) {
-        await api(`/api/presets/${encodeURIComponent(p.name)}`, { method: 'DELETE' });
-        loadPresets();
-      }
+      const ok = await act('Delete preset', () => api(
+        `/api/presets/${encodeURIComponent(p.name)}`, { method: 'DELETE' }),
+      `Preset "${p.name}" deleted`);
+      if (ok !== null) loadPresets();
     };
     box.appendChild(div);
   }
@@ -698,14 +766,34 @@ async function loadConfig() {
   // queue query), so it has to be restored into the box: it used to be a
   // one-way write, leaving the station playing a filtered subset while the box
   // looked empty and the library list showed everything.
-  $('search').value = cfg.playback?.search ?? '';
-  state.activeGenres = new Set(cfg.playback?.genres || []);
-  state.activeDecades = new Set(cfg.playback?.decades || []);
+  // Only repopulate an input the user is not typing in: a refresh fired by
+  // another card's Save used to wipe an unsaved search / artist filter while the
+  // list still showed its results.
+  if (document.activeElement !== $('search')) {
+    $('search').value = cfg.playback?.search ?? '';
+  }
+  // The chips must follow the saved selection: loadConfig runs after EVERY save
+  // (DJ, volume, streaming), and replacing the sets without re-rendering left a
+  // stale .on highlight that "Apply" then dropped from the config.
+  const savedGenres = (cfg.playback?.genres || []).map(String);
+  const savedDecades = (cfg.playback?.decades || []).map(Number);
+  const chipsChanged =
+    JSON.stringify([...state.activeGenres].sort()) !== JSON.stringify([...savedGenres].sort())
+    || JSON.stringify([...state.activeDecades].sort((a, b) => a - b))
+       !== JSON.stringify([...savedDecades].sort((a, b) => a - b));
+  state.activeGenres = new Set(savedGenres);
+  state.activeDecades = new Set(savedDecades);
+  if (chipsChanged) {
+    // allSettled: a failing chip list must not abort the rest of loadConfig.
+    await Promise.allSettled([loadGenres(), loadDecades()]);
+  }
   // Artist filter (playback.artists). It narrows the queue the same way the genre
   // chips do, and it is what makes the artist-run cap unsatisfiable when it names
   // a single band — the Programs card says so.
   const artistInput = $('filter-artists');
-  if (artistInput) artistInput.value = (cfg.playback.artists || []).join(', ');
+  if (artistInput && document.activeElement !== artistInput) {
+    artistInput.value = (cfg.playback.artists || []).join(', ');
+  }
   renderFilterNote();
 
   // Icecast Streaming card: port + public host (the external URL host).
@@ -809,10 +897,20 @@ function renderTtsParams(tts, values) {
     const digits = p.type === 'int' ? 0 : ttsDecimals(step);
     const unit = p.unit ? ` ${esc(p.unit)}` : '';
     const shown = Number(value).toFixed(digits);
-    return `<label class="field"><span>${label}: <b id="${id}-val">${shown}</b>${unit} ${help}</span>`
-      + `<input type="range" id="${id}" data-tts-param="${esc(p.key)}"`
+    // Every value here comes from the TTS service's /v1/capabilities (or a saved
+    // dj.tts_params), so the numeric attributes are coerced and escaped like the
+    // rest of the card: a quote in one of them broke out of the attribute.
+    const num = (v, fallback) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : fallback;
+    };
+    const min = esc(String(num(p.min, 0)));
+    const max = esc(String(num(p.max, 1)));
+    return `<label class="field"><span>${label}: <b id="${esc(id)}-val">${shown}</b>${unit} ${help}</span>`
+      + `<input type="range" id="${esc(id)}" data-tts-param="${esc(p.key)}"`
       + ` data-tts-type="${esc(p.type || 'float')}" data-tts-digits="${digits}"`
-      + ` min="${p.min ?? 0}" max="${p.max ?? 1}" step="${step}" value="${value}" /></label>`;
+      + ` min="${min}" max="${max}" step="${esc(String(num(step, 0.01)))}"`
+      + ` value="${esc(String(num(value, 0)))}" /></label>`;
   }).join('');
   // Live numeric read-outs ("Speed: 1.05×") next to each slider.
   host.querySelectorAll('input[type=range]').forEach((el) => {
@@ -905,8 +1003,9 @@ async function loadTtsCard() {
   const entry = voices.find((v) => v.id === $('dj-voice').value) || voices[0];
   const replaced = (tts.configured_voice && current
     && tts.configured_voice !== current)
-    ? ` ⚠ the configured voice “${esc(tts.configured_voice)}” is not offered by this`
-      + ` engine — speaking with ${esc(current)}; press Save in this card to keep that.`
+    // textContent, so no esc(): escaped text here showed as &amp;/&quot;.
+    ? ` ⚠ the configured voice “${tts.configured_voice}” is not offered by this`
+      + ` engine — speaking with ${current}; press Save in this card to keep that.`
     : '';
   if (entry && entry.installed === false) {
     $('dj-voice-note').textContent =
@@ -1023,7 +1122,10 @@ async function loadHealth() {
     const h = await api('/api/health');
     const bits = [
       `${h.library.total} tracks`,
-      h.llm.ok ? `LLM ok (${state.config?.llm?.model || ''})` : 'LLM offline',
+      // h.llm.model is the live one: state.config is whatever GET /api/config
+      // returned last, so after "Save LLM settings" the header kept naming the
+      // previous model until a page reload.
+      h.llm.ok ? `LLM ok (${h.llm.model || state.config?.llm?.model || ''})` : 'LLM offline',
       // Name the voice and the language that will actually speak, plus the fix:
       // "voice missing" alone sent a user hunting for a silent DJ after the
       // default voice changed.
@@ -1265,10 +1367,13 @@ async function pollScan() {
     } else {
       el.className = 'meta dim';
     }
-    loadGenres(); loadDecades(); loadHealth(); loadLibraryStats();
-    // A scan can add files that still need a loudness measurement — refresh
-    // the volume card so its backlog count is never stale.
-    loadLoudness();
+    // Guarded: pollScan is invoked bare from a timer, so an unguarded reject
+    // here became an unhandled rejection and the rest of the refresh never ran
+    // (a busy DB during a scan is exactly when /api/library/decades can 500).
+    for (const p of [loadGenres(), loadDecades(), loadHealth(), loadLibraryStats(),
+                     loadLoudness()]) {
+      Promise.resolve(p).catch((e) => console.warn('refresh after scan failed:', e));
+    }
   }
 }
 
@@ -1350,12 +1455,20 @@ async function pollLoudness() {
 // Start the poller unless one is already running. Every loudness button and the
 // init path call THIS, not pollLoudness(): the chain is self-recursive, and
 // calling it directly added one more concurrent loop per press.
+// The handle is claimed SYNCHRONOUSLY: the old `if (!x) poll()` guard saw null
+// while the first chain was still awaiting its fetch, so two quick clicks ran
+// two concurrent chains and each overwrote the other's handle (the survivor
+// could then never be cancelled).
 function startLoudnessPoll() {
-  if (!loudnessPoll) pollLoudness();
+  if (loudnessPoll) return;
+  loudnessPoll = true;   // placeholder until the first reply schedules a timer
+  pollLoudness();
 }
 
 function startScanPoll() {
-  if (!scanPoll) pollScan();
+  if (scanPoll) return;
+  scanPoll = true;
+  pollScan();
 }
 
 /* ---------- wiring ---------- */
@@ -1463,10 +1576,14 @@ function wire() {
   $('skip').onclick = () => act('Skip', () => api('/api/transport/skip', { method: 'POST' }),
     'Skipped to the next track');
   $('pauseresume').onclick = async () => {
-    const paused = $('pauseresume').textContent.includes('Resume');
-    await act(paused ? 'Resume' : 'Pause',
+    // The action comes from the last state we saw, not from the button label:
+    // the label only follows WebSocket frames, so with the socket down a click
+    // re-sent the same action forever and the station never resumed.
+    const paused = !!state.paused;
+    const ok = await act(paused ? 'Resume' : 'Pause',
       () => api(`/api/transport/${paused ? 'resume' : 'pause'}`, { method: 'POST' }),
       paused ? 'Playback resumed' : 'Playback paused');
+    if (ok !== null) state.paused = !paused;
   };
   $('preview').onclick = async () => {
     $('preview').disabled = true;
@@ -1476,7 +1593,10 @@ function wire() {
       $('np-dj').textContent = r.text;
       if (r.audio_url) {
         const el = $('preview-audio');
-        el.hidden = false; el.src = r.audio_url; el.play();
+        el.hidden = false; el.src = r.audio_url;
+        // .catch like the test-voice button: an autoplay refusal here used to
+        // surface as an unhandled rejection while the toast claimed success.
+        el.play().catch(() => toast('Press play on the preview player', 'info'));
         toast('DJ line generated — playing the preview');
       } else {
         toast('The DJ line was written but the voice service returned no audio '
@@ -1581,28 +1701,39 @@ function wire() {
   $('do-search').onclick = () => loadTracks($('search').value.trim());
   $('search').onkeydown = (e) => { if (e.key === 'Enter') $('do-search').click(); };
 
+  // Both buttons disable while in flight AND take the selection before
+  // awaiting: a double-click used to send the same list twice (two replaces,
+  // two skips — the second skip advanced past the first track the user picked).
   $('queue-selected').onclick = async () => {
     if (!state.selected.size) { toast('Select some tracks first', 'info'); return; }
-    const n = state.selected.size;
+    const ids = [...state.selected];
+    const n = ids.length;
+    state.selected.clear();
+    $('queue-selected').disabled = true;
     const ok = await act('Add to queue', () => api('/api/queue', {
       method: 'POST',
-      body: JSON.stringify({ track_ids: [...state.selected] }),
+      body: JSON.stringify({ track_ids: ids }),
     }), `${n} track${n === 1 ? '' : 's'} added to the queue`);
+    $('queue-selected').disabled = false;
     if (ok === null) return;
-    state.selected.clear(); loadTracks($('search').value.trim()); loadQueue();
+    loadTracks($('search').value.trim()); loadQueue();
   };
   $('play-selected').onclick = async () => {
     if (!state.selected.size) { toast('Select some tracks first', 'info'); return; }
-    const n = state.selected.size;
+    const ids = [...state.selected];
+    const n = ids.length;
+    state.selected.clear();
+    $('play-selected').disabled = true;
     const ok = await act('Play selection', async () => {
       await api('/api/queue', {
         method: 'POST',
-        body: JSON.stringify({ track_ids: [...state.selected], replace: true }),
+        body: JSON.stringify({ track_ids: ids, replace: true }),
       });
       return api('/api/transport/skip', { method: 'POST' });
     }, `Queue replaced with your ${n} selected track${n === 1 ? '' : 's'}`);
+    $('play-selected').disabled = false;
     if (ok === null) return;
-    state.selected.clear(); loadTracks($('search').value.trim()); loadQueue();
+    loadTracks($('search').value.trim()); loadQueue();
   };
   $('clear-queue').onclick = async () => {
     const ok = await act('Clear the queue', () => api('/api/queue/clear', { method: 'POST' }),
@@ -1713,6 +1844,13 @@ function wire() {
     }
   };
   $('save-program').onclick = async () => {
+    // Without a loaded theme list there is nothing to read the switched-off
+    // set from, and disabledProgramThemes() would silently send [] — the user's
+    // whole exclusion set re-enabled by a click on a card that failed to load.
+    if (!state.programData) {
+      toast('The program themes are not loaded yet — nothing saved', 'err');
+      return;
+    }
     const ok = await act('Save programs', () => api('/api/config', {
       method: 'PUT',
       body: JSON.stringify({

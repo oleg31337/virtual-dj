@@ -12,6 +12,14 @@ from . import config
 
 _LOCAL = threading.local()
 
+# Every connection this process has opened, keyed by id(). Thread-local
+# storage alone cannot reach another thread's connection, and both shutdown
+# and the test fixtures need to drop them ALL: a request served on a worker
+# thread (Starlette's TestClient, the broadcaster) would otherwise keep a
+# connection to a *previous* database file alive and silently write there.
+_OPEN: dict[int, sqlite3.Connection] = {}
+_OPEN_LOCK = threading.Lock()
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tracks (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,6 +96,13 @@ CREATE INDEX IF NOT EXISTS idx_history_played ON history(played_at);
 def connect() -> sqlite3.Connection:
     """Return a thread-local connection (SQLite objects are not thread-safe)."""
     conn = getattr(_LOCAL, "conn", None)
+    if conn is not None:
+        # Another thread may have closed it (``close_all`` at shutdown or in
+        # the test fixtures) — never hand back a dead connection.
+        with _OPEN_LOCK:
+            alive = _OPEN.get(id(conn)) is conn
+        if not alive:
+            conn = None
     if conn is None:
         config.ensure_dirs()
         Path(config.DB_PATH).parent.mkdir(parents=True, exist_ok=True)
@@ -97,6 +112,8 @@ def connect() -> sqlite3.Connection:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
         _LOCAL.conn = conn
+        with _OPEN_LOCK:
+            _OPEN[id(conn)] = conn
     return conn
 
 
@@ -166,9 +183,30 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 def close() -> None:
+    """Close this thread's connection (other threads keep theirs)."""
     conn = getattr(_LOCAL, "conn", None)
     if conn is not None:
+        _LOCAL.conn = None
+        with _OPEN_LOCK:
+            _OPEN.pop(id(conn), None)
         conn.close()
+
+
+def close_all() -> None:
+    """Close every connection this process opened, on whatever thread.
+
+    Shutdown and the test fixtures use this: closing only the caller's
+    connection leaves a worker thread holding the old database file open.
+    """
+    with _OPEN_LOCK:
+        conns = list(_OPEN.values())
+        _OPEN.clear()
+    for conn in conns:
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
+    if getattr(_LOCAL, "conn", None) is not None:
         _LOCAL.conn = None
 
 
@@ -340,10 +378,13 @@ def recent_history(limit: int = 50) -> list[dict[str, Any]]:
     except (TypeError, ValueError):
         limit = 50
     limit = max(1, min(limit, 500))
+    # ORDER BY h.id, not played_at: played_at has one-second resolution, so rows
+    # written in the same second (a DJ break plus its track, a burst of skips)
+    # came back in arbitrary order and LIMIT could cut the wrong one.
     rows = connect().execute(
         "SELECT h.played_at, t.id, t.title, t.artist, t.album "
         "FROM history h LEFT JOIN tracks t ON t.id = h.track_id "
-        "ORDER BY h.played_at DESC LIMIT ?",
+        "ORDER BY h.id DESC LIMIT ?",
         (limit,),
     ).fetchall()
     return rows_to_dicts(rows)

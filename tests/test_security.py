@@ -367,7 +367,8 @@ def test_applying_a_preset_cannot_smuggle_unknown_keys(client):
     assert made.status_code == 200
     applied = client.post("/api/presets/sneaky/apply")
     assert applied.status_code == 422
-    assert "unknown key" in applied.json()["detail"]
+    # Same gate as PUT /api/config, so the same payload: the offending key named.
+    assert applied.json()["detail"]["unknown"] == ["icecast.nonsense_key"]
 
 
 def test_cross_site_state_changes_are_refused(client):

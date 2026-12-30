@@ -502,7 +502,10 @@ class Analyzer:
             restart = False
             with self._lock:
                 self._threads = [t for t in self._threads if t is not me]
-                if not self._threads:
+                # `epoch == self._epoch`: a worker from a pass that was stopped
+                # and restarted must not flip the CURRENT pass's state flags
+                # (stop() clears _threads, so the old thread is not in the list).
+                if epoch == self._epoch and not self._threads:
                     self.running = False
                     self.finished_at = time.time()
                     # A start() that landed while this pass was still running

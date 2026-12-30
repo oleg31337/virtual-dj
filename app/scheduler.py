@@ -671,6 +671,7 @@ class Scheduler:
                 if item["uid"] == uid:
                     self._queue.pop(index)
                     self._prepared.pop(uid, None)
+                    self._attempts.pop(uid, None)
                     return True
         return False
 
@@ -754,8 +755,10 @@ class Scheduler:
                 self._prefetch_once()
             except Exception:
                 log.exception("prefetch iteration failed")
-            self._wake.wait(timeout=5.0)
+            # Clear BEFORE waiting: clearing after the wait swallows a wakeup
+            # that lands between the timeout returning and the clear.
             self._wake.clear()
+            self._wake.wait(timeout=5.0)
 
     def _prefetch_once(self) -> None:
         if not config.get("dj.enabled", True):
@@ -793,19 +796,37 @@ class Scheduler:
             # the DJ introduces songs, never the station's scheduling (see
             # dj.generate_script). The boundary still gets a break, it just
             # does not announce a vibe switch.
-            prepared = dj.prepare_break(item["track"], prior)
+            try:
+                prepared = dj.prepare_break(item["track"], prior)
+            except Exception:
+                # A raise here (junk stream.bitrate_kbps reaching int(),
+                # a subprocess timeout, a failed cache move) used to escape past
+                # the whole loop: the attempt was never counted, so the LLM was
+                # re-asked every 5 s forever — exactly what MAX_BREAK_ATTEMPTS
+                # exists to stop.
+                log.exception("DJ break preparation raised for %s - %s",
+                              item["track"].get("artist"), item["track"].get("title"))
+                prepared = None
+            # The item may have been dequeued, replaced or cleared while we were
+            # in the LLM/TTS call (seconds to minutes). Writing the result back
+            # for a uid that is gone leaks one _prepared entry per clear AND
+            # pins its mp3 in the cache forever (maintenance.protected_names).
             if prepared:
                 with self._lock:
-                    self._prepared[uid] = prepared
-                    self._attempts.pop(uid, None)
-                log.info(
-                    "prepared DJ break for %s - %s in %.1fs (%.1fs audio)",
-                    item["track"].get("artist"), item["track"].get("title"),
-                    time.monotonic() - started, prepared.get("duration", 0.0),
-                )
+                    still_queued = any(q["uid"] == uid for q in self._queue)
+                    if still_queued:
+                        self._prepared[uid] = prepared
+                        self._attempts.pop(uid, None)
+                if still_queued:
+                    log.info(
+                        "prepared DJ break for %s - %s in %.1fs (%.1fs audio)",
+                        item["track"].get("artist"), item["track"].get("title"),
+                        time.monotonic() - started, prepared.get("duration", 0.0),
+                    )
             else:
                 with self._lock:
-                    self._attempts[uid] = attempts + 1
+                    if any(q["uid"] == uid for q in self._queue):
+                        self._attempts[uid] = attempts + 1
                 log.warning(
                     "DJ break preparation failed for %s - %s (attempt %d/%d)",
                     item["track"].get("artist"), item["track"].get("title"),

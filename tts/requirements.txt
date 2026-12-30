@@ -8,5 +8,5 @@ httpx>=0.28,<1
 # Second engine (also the fallback voice). The app no longer needs it.
 piper-tts>=1.2,<2
 
-# test
-pytest>=8,<9
+# test — pytest >= 9.0.3: PYSEC-2026-1845
+pytest>=9.0.3,<10

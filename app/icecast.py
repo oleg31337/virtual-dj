@@ -102,10 +102,11 @@ class IcecastPusher:
         port = _as_int(config.get("icecast.port", 8008), 8008)
         mount = config.get("icecast.mount", "virtualdj")
         password = config.secret("icecast.source_password")
-        # env_int, not int(os.environ[...]): compose forwards an unset var as
-        # the empty string, and int("") used to raise ValueError inside the
-        # supervisor thread -- killing the pusher for good.
-        app_port = config.env_int("VDJ_PORT", 8420)
+        # The port the server is actually on: --port (app.main) wins over
+        # VDJ_PORT, and compose forwards an unset var as the empty string
+        # (int("") used to raise ValueError inside the supervisor thread,
+        # killing the pusher for good) -- config.app_port() handles both.
+        app_port = config.app_port()
         source = _PUSH_SOURCE_URL.format(port=app_port)
         # Icecast requires the source to declare a Content-Type. ffmpeg's
         # icecast muxer sends audio/mpeg for mp3; we make it explicit.
@@ -169,6 +170,7 @@ class IcecastPusher:
 
             with self._lock:
                 self._proc = proc
+            started_at = time.monotonic()
 
             # Wait for it to exit (or for stop). Drain stderr so the pipe
             # doesn't block the child, and log ffmpeg's complaints. The buffer
@@ -205,6 +207,14 @@ class IcecastPusher:
             tail = b"".join(list(stderr)[-5:]).decode("utf-8", "replace").rstrip()
             log.warning("icecast pusher exited (code %s); restarting. %s",
                         code, tail)
+            # A pusher that had been streaming fine for a while starts over from
+            # the first retry delay. Without this the backoff only ever grew:
+            # after four flaps over the process lifetime every later relaunch
+            # (config apply, POST /api/icecast/restart, a transient reject)
+            # waited the full 15 s with the mount empty, dropping every external
+            # player — icecast_server.py already resets its backoff this way.
+            if time.monotonic() - started_at > 60.0:
+                backoff = 1.0
             if self._stop.wait(backoff):
                 break
             backoff = min(backoff * 2, 15)

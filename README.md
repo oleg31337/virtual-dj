@@ -629,7 +629,6 @@ The sections the web UI does not already document elsewhere in this file:
 | Key | Default | Meaning |
 |---|---|---|
 | `music_dir` | `~/Music` (`/music` in the container) | Where the library lives |
-| `voices_dir` | _blank_ = `$VDJ_DATA_DIR/voices` | Legacy (Piper models on the app side); unused with the TTS service, where models live in the service's own volume |
 | `playback.shuffle` | `true` | Flat shuffle when programs are off |
 | `playback.genres` / `playback.decades` / `playback.artists` | `[]` | The *Genres/decades* card's selection: empty = everything |
 | `playback.search` | `""` | Free-text filter applied to every queue fill |
@@ -694,7 +693,34 @@ diagnosing without attaching to the container.
 `PUT /api/config` rejects any key the app does not read with **HTTP 422** and
 lists it (`{"unknown": ["playback.repeat_windows"]}`). A mistyped key used to be
 stored and silently ignored — the UI showed the setting as saved while nothing
-consumed it.
+consumed it. The same gate runs when a **preset is applied** (`POST
+/api/presets/{name}/apply`), and the URL/host checks travel with it: a saved
+preset cannot smuggle a `file://` LLM endpoint or an Icecast host the API itself
+refuses. Both responses return the config **redacted** (`***` for the Icecast
+passwords), as `GET /api/config` always did.
+
+### What the control surface refuses to do
+
+Guards that exist because the API port is reachable from wherever it is exposed:
+
+- `music_dir` must be a real directory **outside** the system trees (`/etc`,
+  `/proc`, `/root`, `/usr/…`, the home directory itself) — matched by containment,
+  not by an exact path list, so `/etc/ssl` and `/root/.ssh` are refused too.
+- `llm.base_url`, `tts.base_url` and `icecast.host` are validated on the way in
+  (`netguard`): http/https only, no embedded credentials, no link-local /
+  metadata endpoints. The Icecast host must be a bare hostname — it lands in
+  `icecast://source:<password>@host`.
+- `voices_dir` is not a config key at all any more: the housekeeping sweep
+  deletes stale files in that directory, so a config-supplied path turned
+  `POST /api/cache/clean` into an arbitrary-directory delete. The app-side voices
+  directory is fixed at `$VDJ_DATA_DIR/voices`.
+- `data/config.json` is written `0600` (it holds the Icecast passwords); it used
+  to inherit the umask.
+- `/api/health` is unauthenticated, so it memoises its probe results for a few
+  seconds and strips absolute file paths from the payload.
+- The WebSocket handshake counts failed credentials in the same throttle as the
+  HTTP middleware, and the throttle keys on both the peer address and
+  `X-Forwarded-For` (rotating the header alone no longer dodges it).
 
 ## Volume normalization
 
@@ -807,7 +833,7 @@ Edit `User=`, `WorkingDirectory=`, and the `ExecStart` path first.
 
 | Module | Role |
 |--------|------|
-| `app/config.py` | `data/config.json` defaults + the env bridge (empty value = unset), path resolution (`DATA_DIR`, `voices_dir()`, `ensure_dirs`) |
+| `app/config.py` | `data/config.json` defaults + the env bridge (empty value = unset), path resolution (`DATA_DIR`, `voices_dir()` — fixed under `DATA_DIR` and not a config key, `ensure_dirs`) |
 | `app/db.py` | SQLite schema and queries: tracks, play history, loudness, misses |
 | `app/library.py` | Filesystem scan + tag extraction (mutagen); **every queue-level rule lives here** — `query_tracks`, `interleave_artists` (cap + gap), `artist_positions`, `repeat_window`, `program_size_for`, the theme list |
 | `app/enrich.py` | MusicBrainz / Wikipedia lookups (language-aware, misses cached) |

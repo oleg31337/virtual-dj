@@ -55,6 +55,24 @@ def env_flag(name: str, default: bool = False) -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+# The port the HTTP server is really bound to. app.main takes --port, which
+# does NOT set VDJ_PORT, and the Icecast pusher pulls its /stream.mp3 feed over
+# HTTP from this same process — so it has to know the actual port (a --port
+# that disagreed with VDJ_PORT pointed the pusher at a dead port: the mount
+# stayed empty and the log only said "Connection refused").
+_APP_PORT: int | None = None
+
+
+def set_app_port(port: int) -> None:
+    global _APP_PORT
+    _APP_PORT = int(port)
+
+
+def app_port() -> int:
+    """The port this process serves on (see ``set_app_port``)."""
+    return _APP_PORT if _APP_PORT is not None else env_int("VDJ_PORT", 8420)
+
+
 DATA_DIR = Path(env_str("VDJ_DATA_DIR", str(BASE_DIR / "data")))
 WEB_DIR = BASE_DIR / "web"
 CACHE_DIR = DATA_DIR / "cache"
@@ -63,20 +81,15 @@ VOICES_DIR = DATA_DIR / "voices"
 
 
 def voices_dir() -> Path:
-    """Where the app-side Piper voice models would live (legacy).
+    """Where app-side voice files live — always under DATA_DIR.
 
-    Only the retired in-app Piper engine used this; models now belong to the TTS
-    service and its own volume. Kept because ``voices_dir`` is a documented config
-    key and the strict ``PUT /api/config`` rejects a key DEFAULTS does not
-    declare.
-
-    ``voices_dir`` (config.json) wins when set; otherwise the default is
-    ``$VDJ_DATA_DIR/voices``. Read at CALL time, so a test/profile that repoints
-    ``VOICES_DIR`` or ``DATA_DIR`` is honoured instead of a value frozen at
-    import.
+    This used to be a ``voices_dir`` config key. It is now fixed at
+    ``$VDJ_DATA_DIR/voices``: the housekeeping sweep walks this directory and
+    DELETES stale downloads in it, so a config-supplied path turned
+    ``POST /api/cache/clean`` into an arbitrary-directory file delete. Speech
+    models belong to the TTS service and its own volume anyway.
     """
-    configured = str(get("voices_dir", "") or "").strip()
-    return Path(configured).expanduser() if configured else VOICES_DIR
+    return VOICES_DIR
 CONFIG_PATH = DATA_DIR / "config.json"
 DB_PATH = Path(env_str("VDJ_DB_PATH", str(DATA_DIR / "vdj.sqlite3")))
 
@@ -85,9 +98,6 @@ DEFAULTS: dict[str, Any] = {
     # Where to look for music. Set it in the web UI (Library panel), or
     # override at first boot with VDJ_MUSIC_DIR.
     "music_dir": env_str("VDJ_MUSIC_DIR", str(Path.home() / "Music")),
-    # Legacy: only the retired in-app Piper engine read this. Speech models now
-    # live in the TTS service's own volume (``tts.base_url`` below).
-    "voices_dir": "",
     "stream": {
         "bitrate_kbps": 128,
         "sample_rate": 44100,
@@ -548,9 +558,7 @@ def load_config(force: bool = False) -> dict[str, Any]:
             # Persist the one-time migration (+ its flag) so a deliberate later
             # choice of the old window is never rewritten again on load.
             try:
-                tmp = CONFIG_PATH.with_suffix(".tmp")
-                tmp.write_text(json.dumps(_CACHE, indent=2), "utf-8")
-                tmp.replace(CONFIG_PATH)
+                _write_config(_CACHE)
             except OSError as exc:
                 log.warning("could not persist the loudness window migration (%s)",
                             exc)
@@ -572,11 +580,24 @@ def save_config(patch: dict[str, Any]) -> dict[str, Any]:
         current = load_config()
         merged = _deep_merge(current, patch)
         ensure_dirs()
-        tmp = CONFIG_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(merged, indent=2), "utf-8")
-        tmp.replace(CONFIG_PATH)
+        _write_config(merged)
         _CACHE = merged
         return deepcopy(merged)
+
+
+def _write_config(data: dict[str, Any]) -> None:
+    """Persist the config atomically, owner-only.
+
+    config.json holds the Icecast source and admin passwords, so it must not be
+    world-readable: it was written with the ambient umask (0664 on a typical
+    host) while only the rendered icecast.xml was chmod 0600.
+    """
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2)
+    os.chmod(tmp, 0o600)
+    tmp.replace(CONFIG_PATH)
 
 
 def get(dotpath: str, default: Any = None) -> Any:

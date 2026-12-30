@@ -40,7 +40,7 @@ def wide_library(tmp_path, monkeypatch):
         )
     conn.commit()
     yield
-    db.close()
+    db.close_all()
 
 
 def _insert(conn, path, artist, genre, year, title="Song"):

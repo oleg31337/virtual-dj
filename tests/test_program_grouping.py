@@ -41,7 +41,7 @@ def tiny_library(tmp_path, monkeypatch):
         )
     conn.commit()
     yield
-    db.close()
+    db.close_all()
 
 
 def _set_program(monkeypatch, **overrides):

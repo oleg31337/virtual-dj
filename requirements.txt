@@ -5,6 +5,6 @@ httpx>=0.28,<1
 # Speech synthesis lives in the `tts` container now (see docs/tts-service.md):
 # the app only speaks HTTP to it, so no TTS engine dependency belongs here.
 
-# test
-pytest>=8,<9
+# test — pytest >= 9.0.3: PYSEC-2026-1845 (fixed upstream, test-only dep)
+pytest>=9.0.3,<10
 pytest-asyncio>=0.24,<2

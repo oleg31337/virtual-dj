@@ -37,6 +37,9 @@ def main() -> None:
     parser.add_argument("--no-voice-download", action="store_true",
                         help="skip the first-run voice auto-download")
     args = parser.parse_args()
+    # Tell the rest of the process which port we actually serve on (the Icecast
+    # pusher reads /stream.mp3 from here over HTTP).
+    config.set_app_port(args.port)
 
     # Allow skipping via env (used by the Docker image / compose).
     skip_voice_download = (
